@@ -1,5 +1,6 @@
 var Clay = require('@rebble/clay');
 var clayConfig = require('./config.json');
+var customClay = require('./custom-clay');
 
 // Filter manually because this Clay version predates Emery's capability names.
 var watchInfo = null;
@@ -10,13 +11,14 @@ if (!watchInfo || watchInfo.platform !== 'emery') {
     if (section.items) {
       section.items = section.items.filter(function (item) {
         return item.messageKey !== 'complication_mode' &&
+               item.messageKey !== 'auto_fallback' &&
                item.messageKey !== 'tap_to_cycle';
       });
     }
   });
 }
 
-var clay = new Clay(clayConfig, null, {autoHandleEvents: false});
+var clay = new Clay(clayConfig, customClay, {autoHandleEvents: false});
 
 var translations = {
     EN: { trans_connected: 'Linked', trans_disconnected: 'No Link', trans_abbr_sunday: 'Su', trans_abbr_monday: 'Mo', trans_abbr_tuesday: 'Tu', trans_abbr_wedsday: 'We', trans_abbr_thursday: 'Th', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Sa', trans_january: 'January', trans_february: 'February', trans_march: 'March', trans_april: 'April', trans_may: 'May', trans_june: 'June', trans_july: 'July', trans_august: 'August', trans_september: 'September', trans_october: 'October', trans_november: 'November', trans_december: 'December', trans_sunday: 'Sunday', trans_monday: 'Monday', trans_tuesday: 'Tuesday', trans_wedsday: 'Wednesday', trans_thursday: 'Thursday', trans_friday: 'Friday', trans_saturday: 'Saturday' },
@@ -1610,7 +1612,7 @@ Pebble.addEventListener(
           payload.complication_mode >=
             0 &&
           payload.complication_mode <=
-            4 &&
+            6 &&
           Math.floor(
             payload.complication_mode
           ) ===

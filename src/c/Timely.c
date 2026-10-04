@@ -58,6 +58,7 @@ static int s_batt_width = 44;
 #define PK_WEATHER_COND 11
 #define PK_TAP_TO_CYCLE 12
 #define PK_WEATHER_TIMESTAMP 13
+#define PK_AUTO_FALLBACK 14
 
 #define MSG_VAL_TIMEZONE_OFFSET 103
 #define MSG_VAL_SEND_WATCH_VERSION 104
@@ -70,9 +71,11 @@ enum ComplicationMode {
   MODE_HEART = 2,
   MODE_SLEEP = 3,
   MODE_ROTATE = 4,
-  MODE_NONE = 5
+  MODE_NONE = 5,
+  MODE_AUTO = 6
 };
 static uint8_t complication_mode = MODE_WEATHER;
+static uint8_t auto_fallback = MODE_WEATHER;   // MODE_WEATHER or MODE_STEPS, used by MODE_AUTO
 static uint8_t active_display_metric = MODE_WEATHER;
 static int cached_steps = 0;
 static int cached_bpm = 0;
@@ -192,7 +195,8 @@ static bool weather_needed(void) {
     return false;
   }
 #if defined(PBL_PLATFORM_EMERY)
-  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE;
+  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE ||
+         (complication_mode == MODE_AUTO && auto_fallback == MODE_WEATHER);
 #else
   return true;
 #endif
@@ -301,6 +305,97 @@ static bool update_health_cache(void) {
 }
 
 #if defined(PBL_PLATFORM_EMERY)
+// Auto mode: look back this far for a finished sleep session, and keep showing
+// the sleep summary for this long after waking.
+#define AUTO_SLEEP_LOOKBACK_SEC (16 * 60 * 60)
+#define AUTO_SLEEP_SHOW_SEC (60 * 60)
+
+// End of the most recent finished sleep session, cached because scanning the
+// activity history is too costly to repeat on every movement update.
+static time_t auto_last_sleep_end = 0;
+
+static bool last_sleep_end_cb(HealthActivity activity, time_t time_start, time_t time_end, void *context) {
+  *(time_t *)context = time_end;
+  return false;   // iterating backwards, so the first session is the most recent
+}
+
+static void scan_last_sleep_end(void) {
+  time_t now = time(NULL);
+  auto_last_sleep_end = 0;
+  health_service_activities_iterate(HealthActivitySleep, now - AUTO_SLEEP_LOOKBACK_SEC, now,
+                                    HealthIterationDirectionPast, last_sleep_end_cb, &auto_last_sleep_end);
+}
+
+// Auto's fallback, as steps when weather updates are turned off.
+static uint8_t auto_fallback_metric(void) {
+  return (auto_fallback == MODE_WEATHER && adv_settings.weather_update == 0) ? MODE_STEPS : auto_fallback;
+}
+
+// Pick what MODE_AUTO shows right now: sleep summary while asleep and for an
+// hour after waking, heart rate while walking/running/in a workout, otherwise
+// the configured fallback. Falls back too when health data is unavailable.
+static uint8_t auto_pick_metric(void) {
+  time_t now = time(NULL);
+  HealthServiceAccessibilityMask access =
+    health_service_metric_accessible(HealthMetricStepCount, time_start_of_today(), now);
+  if (!(access & HealthServiceAccessibilityMaskAvailable)) {
+    return auto_fallback_metric();
+  }
+
+  HealthActivityMask activities = health_service_peek_current_activities();
+  if (activities & (HealthActivitySleep | HealthActivityRestfulSleep)) {
+    return MODE_SLEEP;
+  }
+
+  if (auto_last_sleep_end > 0 && (now - auto_last_sleep_end) < AUTO_SLEEP_SHOW_SEC) {
+    return MODE_SLEEP;
+  }
+
+  if (activities & (HealthActivityWalk | HealthActivityRun | HealthActivityOpenWorkout)) {
+    return MODE_HEART;
+  }
+  return auto_fallback_metric();
+}
+
+// Re-evaluate MODE_AUTO. Returns true when the visible metric changed.
+// rescan_sleep re-reads the sleep history; only sleep / significant updates and
+// the minute tick ask for it, not the frequent movement updates.
+static bool refresh_auto_metric(bool rescan_sleep) {
+  if (complication_mode != MODE_AUTO) {
+    return false;
+  }
+  if (rescan_sleep) {
+    scan_last_sleep_end();
+  }
+  uint8_t metric = auto_pick_metric();
+  bool changed = (metric != active_display_metric);
+  active_display_metric = metric;
+  return changed;
+}
+
+// Health events only matter to MODE_AUTO, so subscribe only while it is selected.
+static void health_event_handler(HealthEventType event, void *context) {
+  if (event != HealthEventSignificantUpdate && event != HealthEventMovementUpdate &&
+      event != HealthEventSleepUpdate) {
+    return;
+  }
+  bool changed = refresh_auto_metric(event != HealthEventMovementUpdate);
+  if (active_display_metric != MODE_WEATHER && update_health_cache()) {
+    changed = true;
+  }
+  if (changed) {
+    layer_mark_dirty(weather_layer);
+  }
+}
+
+static void sync_health_events(void) {
+  if (complication_mode == MODE_AUTO) {
+    health_service_events_subscribe(health_event_handler, NULL);
+  } else {
+    health_service_events_unsubscribe();
+  }
+}
+
 // Compact step count: 987, 4.2k, 10.5k, 105k (truncated, never rounded up).
 static void format_steps(char *buf, size_t len, int steps) {
   if (steps < 1000) {
@@ -380,7 +475,11 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
         graphics_fill_rect(ctx, GRect(cx + 3, cy_steps - 6, 8, 14), 4, GCornersAll);
     }
     else if (active_display_metric == MODE_HEART) {
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
+        if (cached_bpm > 0) {
+          snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
+        } else {
+          snprintf(metric_text, sizeof(metric_text), "--");
+        }
         int r = 6;                // lobe radius; the point keeps its 16 px length
         int cy_heart = SY(31) - 1;   // row of the lobe centres; the heart spans cy-r .. cy+16
         int tri_h = 16;
@@ -1349,6 +1448,7 @@ static void deinit(void) {
   }
 
 #if defined(PBL_PLATFORM_EMERY)
+  health_service_events_unsubscribe();
   if (cached_bpm > 0) {
     persist_write_int(PK_CACHED_BPM, cached_bpm);
   }
@@ -1417,6 +1517,10 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
   bool complication_changed = false;
   if ((units_changed & HOUR_UNIT) && complication_mode == MODE_ROTATE) {
     active_display_metric = next_rotated_metric(active_display_metric);
+    complication_changed = true;
+  }
+
+  if (refresh_auto_metric(true)) {
     complication_changed = true;
   }
 
@@ -1540,10 +1644,16 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
   }
 
 #if defined(PBL_PLATFORM_EMERY)
+  Tuple *auto_fb = dict_find(received, MESSAGE_KEY_auto_fallback);
+  if (auto_fb != NULL) {
+    auto_fallback = (get_int(auto_fb) == MODE_STEPS) ? MODE_STEPS : MODE_WEATHER;
+    persist_write_int(PK_AUTO_FALLBACK, auto_fallback);
+  }
+
   Tuple *comp_mode = dict_find(received, MESSAGE_KEY_complication_mode);
   if (comp_mode != NULL) {
     int32_t requested_mode = get_int(comp_mode);
-    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_NONE) {
+    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_AUTO) {
       complication_mode = (uint8_t)requested_mode;
       persist_write_int(PK_COMPLICATION_MODE, complication_mode);
 
@@ -1552,6 +1662,8 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
             (active_display_metric == MODE_WEATHER && adv_settings.weather_update == 0)) {
           active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
         }
+      } else if (complication_mode == MODE_AUTO) {
+        refresh_auto_metric(true);
       } else {
         active_display_metric = complication_mode;
       }
@@ -1568,6 +1680,7 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
       layer_mark_dirty(weather_layer);
     }
   }
+  sync_health_events();
 
   Tuple *tap_t = dict_find(received, MESSAGE_KEY_tap_to_cycle);
   if (tap_t != NULL) {
@@ -1769,6 +1882,12 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
     update_health_cache();
     layer_mark_dirty(weather_layer);
   }
+  if (complication_mode == MODE_AUTO && refresh_auto_metric(false)) {
+    if (active_display_metric != MODE_WEATHER) {
+      update_health_cache();
+    }
+    layer_mark_dirty(weather_layer);
+  }
 #endif
 
   statusbar_visible();
@@ -1959,13 +2078,22 @@ static void init(void) {
   complication_mode = MODE_WEATHER;
   if (persist_exists(PK_COMPLICATION_MODE)) {
     int32_t saved_mode = persist_read_int(PK_COMPLICATION_MODE);
-    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_NONE) {
+    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_AUTO) {
       complication_mode = (uint8_t)saved_mode;
     }
   }
 
+  // Only an int holding MODE_STEPS selects steps; anything else (including
+  // stale data of another size under this key) means weather.
+  if (persist_exists(PK_AUTO_FALLBACK) && persist_get_size(PK_AUTO_FALLBACK) == (int)sizeof(int32_t)) {
+    auto_fallback = (persist_read_int(PK_AUTO_FALLBACK) == MODE_STEPS) ? MODE_STEPS : MODE_WEATHER;
+  }
+
   if (complication_mode == MODE_ROTATE) {
     active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
+  } else if (complication_mode == MODE_AUTO) {
+    active_display_metric = auto_fallback_metric();
+    refresh_auto_metric(true);
   } else {
     active_display_metric = complication_mode;
   }
@@ -1977,6 +2105,7 @@ static void init(void) {
   if (active_display_metric != MODE_WEATHER && active_display_metric != MODE_NONE) {
     update_health_cache();
   }
+  sync_health_events();
 #endif
 
   if (DEBUGLOG == 1) { debug.general = true; }
