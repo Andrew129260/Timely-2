@@ -150,10 +150,17 @@ var WMOclimacon = {
   99: CLIMACON['lightning']
 };
 
-// The watch owns weather scheduling. The phone polls only its own battery.
+// The watch owns weather scheduling. The phone tracks its own battery via the
+// built-in phone/phone_state plugin (Android + iOS in Pebble app 2.0+) and
+// falls back to navigator.getBattery() on older Android companion apps.
 var batteryIntervalId = null;
+var batteryFallbackTimerId = null;
+var batteryPluginSub = null;
+var batteryPluginLogged = false;
+var latestPluginBattery = null;
 var batteryBusy = false;
 var lastBatterySent = null;
+var lastBatterySentTime = 0;
 var lastCoordinates = null;
 var useCelsius = false;
 var weatherJob = null;
@@ -161,9 +168,6 @@ var weatherGeneration = 0;
 var weatherRetryAfter = 0;
 var weatherShown = false;
 
-var PHONE_BATTERY_SUPPORTED =
-  typeof navigator !== 'undefined' &&
-  typeof navigator.getBattery === 'function';
 var LOCATION_CACHE_MS = 60 * 60000;
 
 var messageQueue = [];
@@ -178,6 +182,24 @@ clayConfig.forEach(function (section) {
     }
   });
 });
+
+function hasPluginBattery() {
+  return (
+    typeof Pebble !== 'undefined' &&
+    typeof Pebble.subscribeToSource === 'function'
+  );
+}
+
+function hasNavigatorBattery() {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.getBattery === 'function'
+  );
+}
+
+function isPhoneBatterySupported() {
+  return hasPluginBattery() || hasNavigatorBattery();
+}
 
 function storedJSON(key, fallback) {
   try {
@@ -274,7 +296,7 @@ function normalizeSettings(raw) {
       value = parseInt(value, 10);
     }
 
-    if (key === 'track_battery' && !PHONE_BATTERY_SUPPORTED) {
+    if (key === 'track_battery' && !isPhoneBatterySupported()) {
       value = 0;
     }
 
@@ -574,17 +596,125 @@ function applyPhoneSettings(settings) {
   );
 }
 
-function updatePhoneBattery(force) {
-  var settings =
-    readSettings();
+function extractPluginBatteryPercent(update) {
+  if (
+    !update ||
+    !update.instances ||
+    !update.instances.length ||
+    !update.instances[0] ||
+    !update.instances[0].properties
+  ) {
+    return null;
+  }
+
+  var prop = update.instances[0].properties.battery_level;
+  if (prop === undefined || prop === null) {
+    return null;
+  }
+
+  var value = null;
+  var unit = '';
+  var max = null;
+
+  if (typeof prop === 'number') {
+    value = prop;
+  } else if (prop && typeof prop === 'object') {
+    if (prop.numericValue && typeof prop.numericValue === 'object') {
+      value = prop.numericValue.value;
+      unit = typeof prop.numericValue.unit === 'string' ? prop.numericValue.unit : '';
+      if (finiteNumber(prop.numericValue.max)) {
+        max = prop.numericValue.max;
+      }
+    } else if (finiteNumber(prop.value)) {
+      value = prop.value;
+      unit = typeof prop.unit === 'string' ? prop.unit : '';
+      if (finiteNumber(prop.max)) {
+        max = prop.max;
+      }
+    } else if (prop.shortText && typeof prop.shortText.text === 'string') {
+      var parsed = parseFloat(prop.shortText.text);
+      if (finiteNumber(parsed)) {
+        value = parsed;
+        if (prop.shortText.text.indexOf('%') !== -1) {
+          unit = '%';
+        }
+      }
+    }
+  }
+
+  if (!finiteNumber(value) || value < 0) {
+    return null;
+  }
+
+  var isPercentScale = (unit === '%' || max === 100 || value > 1);
+  if (!isPercentScale && (max === 1 || (value > 0 && value < 1))) {
+    value = value * 100;
+  }
+
+  if (value < 0 || value > 100) {
+    return null;
+  }
+
+  return Math.round(value);
+}
+
+function sendPhoneBattery(percent, force, ignoreCooldown) {
+  var settings = readSettings();
 
   if (
-    !numberBoolean(
-      settings.track_battery
-    ) ||
+    !numberBoolean(settings.track_battery) ||
+    !settings.PhoneBatteryInterval ||
+    !finiteNumber(percent) ||
+    percent < 0 ||
+    percent > 100
+  ) {
+    return;
+  }
+
+  var intervalMs = settings.PhoneBatteryInterval * 60000;
+  var now = Date.now();
+
+  if (!force) {
+    if (percent === lastBatterySent) {
+      return;
+    }
+
+    if (
+      !ignoreCooldown &&
+      lastBatterySent !== null &&
+      (now - lastBatterySentTime) < intervalMs
+    ) {
+      return;
+    }
+  }
+
+  enqueueMessage(
+    'battery',
+
+    {
+      PhoneBattery: percent
+    },
+
+    function () {
+      lastBatterySent = percent;
+      lastBatterySentTime = Date.now();
+
+      localStorage.setItem(
+        'last_battery_fetch',
+        String(lastBatterySentTime)
+      );
+    }
+  );
+}
+
+function fetchNavigatorBattery(force, ignoreCooldown) {
+  var settings = readSettings();
+
+  if (
+    !numberBoolean(settings.track_battery) ||
     !settings.PhoneBatteryInterval ||
     batteryBusy ||
-    !PHONE_BATTERY_SUPPORTED
+    !hasNavigatorBattery()
   ) {
     return;
   }
@@ -596,55 +726,20 @@ function updatePhoneBattery(force) {
       function (battery) {
         batteryBusy = false;
 
-        if (
-          !numberBoolean(
-            readSettings().track_battery
-          )
-        ) {
+        if (!numberBoolean(readSettings().track_battery)) {
           return;
         }
 
         if (
-          !finiteNumber(
-            battery.level
-          ) ||
+          !finiteNumber(battery.level) ||
           battery.level < 0 ||
           battery.level > 1
         ) {
           return;
         }
 
-        var percent =
-          Math.round(
-            battery.level * 100
-          );
-
-        if (
-          !force &&
-          percent ===
-            lastBatterySent
-        ) {
-          return;
-        }
-
-        enqueueMessage(
-          'battery',
-
-          {
-            PhoneBattery:
-              percent
-          },
-
-          function () {
-            lastBatterySent =
-              percent;
-
-            localStorage.setItem(
-              'last_battery_fetch',
-              String(Date.now())
-            );
-          }
-        );
+        var percent = Math.round(battery.level * 100);
+        sendPhoneBattery(percent, force, ignoreCooldown);
       },
 
       function (error) {
@@ -666,41 +761,146 @@ function updatePhoneBattery(force) {
   }
 }
 
+function stopBatteryPluginSubscription() {
+  if (batteryFallbackTimerId !== null) {
+    clearTimeout(batteryFallbackTimerId);
+    batteryFallbackTimerId = null;
+  }
+
+  if (batteryPluginSub) {
+    try {
+      if (typeof batteryPluginSub.unsubscribe === 'function') {
+        batteryPluginSub.unsubscribe();
+      }
+    } catch (ignore) {}
+    batteryPluginSub = null;
+  }
+
+  latestPluginBattery = null;
+  lastBatterySent = null;
+  lastBatterySentTime = 0;
+}
+
+function startBatteryPluginSubscription() {
+  if (!hasPluginBattery() || batteryPluginSub) {
+    return;
+  }
+
+  try {
+    batteryPluginSub = Pebble.subscribeToSource({
+      category: 'phone',
+      item: 'phone_state',
+      properties: ['battery_level'],
+      onData: function (update) {
+        var percent = extractPluginBatteryPercent(update);
+        if (percent === null) {
+          return;
+        }
+
+        if (batteryFallbackTimerId !== null) {
+          clearTimeout(batteryFallbackTimerId);
+          batteryFallbackTimerId = null;
+        }
+
+        if (!batteryPluginLogged) {
+          batteryPluginLogged = true;
+          console.log('Phone state plugin active: ' + percent + '%');
+        }
+
+        latestPluginBattery = percent;
+        sendPhoneBattery(percent, lastBatterySent === null, false);
+      },
+      onError: function (error) {
+        console.warn(
+          'Phone state plugin error: ' +
+          JSON.stringify(error || {})
+        );
+
+        stopBatteryPluginSubscription();
+
+        if (hasNavigatorBattery()) {
+          fetchNavigatorBattery(lastBatterySent === null, true);
+        }
+      }
+    });
+  } catch (error) {
+    batteryPluginSub = null;
+    console.warn('Phone state plugin subscribe failed: ' + error);
+  }
+}
+
+function updatePhoneBattery(force, ignoreCooldown) {
+  var settings = readSettings();
+
+  if (
+    !numberBoolean(settings.track_battery) ||
+    !settings.PhoneBatteryInterval ||
+    !isPhoneBatterySupported()
+  ) {
+    return;
+  }
+
+  if (hasPluginBattery() && !batteryPluginSub) {
+    startBatteryPluginSubscription();
+  }
+
+  if (latestPluginBattery !== null) {
+    sendPhoneBattery(latestPluginBattery, !!force, !!ignoreCooldown);
+    return;
+  }
+
+  if (hasNavigatorBattery()) {
+    fetchNavigatorBattery(!!force, !!ignoreCooldown);
+  }
+}
+
 function startPolling(force) {
-  if (
-    batteryIntervalId !== null
-  ) {
-    clearInterval(
-      batteryIntervalId
-    );
+  if (batteryIntervalId !== null) {
+    clearInterval(batteryIntervalId);
+    batteryIntervalId = null;
   }
 
-  batteryIntervalId = null;
+  if (batteryFallbackTimerId !== null) {
+    clearTimeout(batteryFallbackTimerId);
+    batteryFallbackTimerId = null;
+  }
 
-  var settings =
-    readSettings();
+  var settings = readSettings();
 
   if (
-    numberBoolean(
-      settings.track_battery
-    ) &&
-    settings.PhoneBatteryInterval > 0 &&
-    PHONE_BATTERY_SUPPORTED
+    !numberBoolean(settings.track_battery) ||
+    !settings.PhoneBatteryInterval ||
+    !isPhoneBatterySupported()
   ) {
-    updatePhoneBattery(
-      !!force
-    );
-
-    batteryIntervalId =
-      setInterval(
-        function () {
-          updatePhoneBattery(false);
-        },
-
-        settings.PhoneBatteryInterval *
-          60000
-      );
+    stopBatteryPluginSubscription();
+    return;
   }
+
+  if (hasPluginBattery()) {
+    startBatteryPluginSubscription();
+
+    if (latestPluginBattery !== null) {
+      sendPhoneBattery(latestPluginBattery, !!force, true);
+    } else if (hasNavigatorBattery()) {
+      // If the plugin does not deliver a reading within 3 seconds, fall back
+      // to navigator.getBattery() so Android users never see stale data.
+      batteryFallbackTimerId = setTimeout(function () {
+        batteryFallbackTimerId = null;
+        if (latestPluginBattery === null) {
+          fetchNavigatorBattery(!!force, true);
+        }
+      }, 3000);
+    }
+  } else {
+    fetchNavigatorBattery(!!force, true);
+  }
+
+  batteryIntervalId = setInterval(
+    function () {
+      updatePhoneBattery(false, true);
+    },
+    settings.PhoneBatteryInterval * 60000
+  );
 }
 
 function validWeatherCache(
@@ -1205,18 +1405,18 @@ Pebble.addEventListener(
     );
 
     // Synchronize the watch-side battery display with this phone's actual
-    // capability. This also handles a watch moving between Android and iOS.
+    // capability. Older iOS companion apps without plugins auto-disable it.
     enqueueMessage(
       'battery-capability',
       {
         message_type: 99,
-        track_battery: PHONE_BATTERY_SUPPORTED
+        track_battery: isPhoneBatterySupported()
           ? numberBoolean(settings.track_battery)
           : 0
       }
     );
 
-    // Battery polling is independent of the watch-version handshake, so start
+    // Battery tracking is independent of the watch-version handshake, so start
     // it immediately rather than waiting for a round-trip AppMessage.
     startPolling(true);
 
@@ -1350,7 +1550,7 @@ Pebble.addEventListener(
 
       // A type-103 request is also sent on Bluetooth reconnect whenever phone
       // battery tracking is enabled. Force a fresh battery value immediately.
-      updatePhoneBattery(true);
+      updatePhoneBattery(true, true);
     } else if (
       type === 104 ||
       type === 106

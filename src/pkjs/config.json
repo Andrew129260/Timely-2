@@ -110,8 +110,9 @@
         "label": "Complication Slot",
         "defaultValue": "1",
         "options": [
-          { "label": "Steps Only", "value": "0" },
+          { "label": "None", "value": "5" },
           { "label": "Weather Only", "value": "1" },
+          { "label": "Steps Only", "value": "0" },
           { "label": "Heart Rate Only", "value": "2" },
           { "label": "Sleep Only", "value": "3" },
           { "label": "Rotate Hourly", "value": "4" }
@@ -251,12 +252,13 @@
     "items": [
       {
         "type": "heading",
-        "defaultValue": "Phone Battery Monitoring (Android only)"
+        "defaultValue": "Phone Battery Monitoring"
       },
       {
         "type": "select",
         "messageKey": "track_battery",
-        "label": "Track Phone Battery (Android only)",
+        "label": "Track Phone Battery",
+        "description": "Supported on Android and iOS (Pebble app 2.0+; updates in 5% steps on iOS).",
         "defaultValue": "1",
         "options": [
           { "label": "No", "value": "0" },

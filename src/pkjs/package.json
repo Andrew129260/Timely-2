@@ -1,7 +1,7 @@
 {
   "name": "timely-2",
   "author": "Andrew129260",
-  "version": "6.0.0",
+  "version": "6.5.5",
   "private": true,
   "keywords": [
     "pebble-app"
@@ -10,6 +10,7 @@
     "@rebble/clay": "1.0.10"
   },
   "pebble": {
+    "manifestVersion": 2,
     "sdkVersion": "3",
     "targetPlatforms": [
       "aplite",
@@ -22,6 +23,28 @@
       "location",
       "configurable",
       "health"
+    ],
+    "usesPermissions": [
+      {
+        "name": "Location",
+        "reason": "To fetch local weather and sunrise/sunset times",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "api.open-meteo.com"
+          ]
+        },
+        "reason": "To download current weather forecasts from Open-Meteo",
+        "required": false
+      },
+      {
+        "name": "Health",
+        "reason": "To show steps, heart rate, and sleep on Pebble Time 2",
+        "required": false
+      }
     ],
     "projectType": "native",
     "displayName": "Timely 2",

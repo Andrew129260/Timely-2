@@ -3,7 +3,7 @@
 
 #define DEBUGLOG 0
 #define TRANSLOG 0
-#define CONFIG_VERSION "6.0.0"
+#define CONFIG_VERSION "6.5.5"
 
 static Window *window;
 static Layer *battery_layer, *datetime_layer, *calendar_layer, *splash_layer, *weather_layer, *statusbar, *slot_status, *slot_top, *slot_bot;
@@ -18,6 +18,7 @@ static GBitmap *image_connection_icon, *image_noconnection_icon, *image_charging
 static uint8_t battery_percent = 10;
 static bool battery_charging = false;
 static bool battery_plugged = false;
+static int8_t cached_phone_battery = -1;
 AppTimer *timezone_request = NULL;
 AppTimer *weather_request = NULL;
 AppTimer *bottom_toggle = NULL;
@@ -44,15 +45,15 @@ static int s_batt_nib_height = 5;
 static int s_batt_width = 44;
 
 #define PK_SETTINGS 0
-#define PK_LANG_GEN 1 
-#define PK_LANG_DATETIME 2 
+#define PK_LANG_GEN 1
+#define PK_LANG_DATETIME 2
 #define PK_LANG_MONTHS 3
 #define PK_LANG_DAYS 4
 #define PK_DEBUGGING 5
 #define PK_ADV_SETTINGS 6
 #define PK_PHONE_BATT 7
-#define PK_COMPLICATION_MODE 8 
-#define PK_CACHED_BPM 9 
+#define PK_COMPLICATION_MODE 8
+#define PK_CACHED_BPM 9
 #define PK_WEATHER_TEMP 10
 #define PK_WEATHER_COND 11
 #define PK_TAP_TO_CYCLE 12
@@ -68,7 +69,8 @@ enum ComplicationMode {
   MODE_WEATHER = 1,
   MODE_HEART = 2,
   MODE_SLEEP = 3,
-  MODE_ROTATE = 4
+  MODE_ROTATE = 4,
+  MODE_NONE = 5
 };
 static uint8_t complication_mode = MODE_WEATHER;
 static uint8_t active_display_metric = MODE_WEATHER;
@@ -161,6 +163,38 @@ static bool timezone_displayed(void) {
   return settings.show_week == 2 || settings.show_day == 3 || settings.show_am_pm == 2;
 }
 
+static bool complication_visible(void) {
+#if defined(PBL_PLATFORM_EMERY)
+  if (complication_mode == MODE_NONE) {
+    return false;
+  }
+  return adv_settings.weather_update != 0 || complication_mode != MODE_WEATHER;
+#else
+  return adv_settings.weather_update != 0;
+#endif
+}
+
+static bool weather_needed(void) {
+  if (!adv_settings.weather_update) {
+    return false;
+  }
+#if defined(PBL_PLATFORM_EMERY)
+  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE;
+#else
+  return true;
+#endif
+}
+
+#if defined(PBL_PLATFORM_EMERY)
+static uint8_t next_rotated_metric(uint8_t current) {
+  uint8_t next = (current + 1) % 4;
+  if (next == MODE_WEATHER && adv_settings.weather_update == 0) {
+    next = (next + 1) % 4;
+  }
+  return next;
+}
+#endif
+
 int32_t get_int(Tuple *t) {
   if (!t) return 0;
   if (t->type == TUPLE_UINT) {
@@ -195,14 +229,12 @@ struct tm *get_time() {
 }
 
 void setColors(GContext* ctx) {
-  window_set_background_color(window, settings.inverted ? GColorWhite : GColorBlack);
   graphics_context_set_stroke_color(ctx, settings.inverted ? GColorBlack : GColorWhite);
   graphics_context_set_fill_color(ctx, settings.inverted ? GColorWhite : GColorBlack);
   graphics_context_set_text_color(ctx, settings.inverted ? GColorBlack : GColorWhite);
 }
 
 void setInvColors(GContext* ctx) {
-  window_set_background_color(window, settings.inverted ? GColorBlack : GColorWhite);
   graphics_context_set_stroke_color(ctx, settings.inverted ? GColorWhite : GColorBlack);
   graphics_context_set_fill_color(ctx, settings.inverted ? GColorBlack : GColorWhite);
   graphics_context_set_text_color(ctx, settings.inverted ? GColorWhite : GColorBlack);
@@ -256,10 +288,13 @@ static bool update_health_cache(void) {
 }
 
 void weather_layer_update_callback(Layer *me, GContext* ctx) {
-  (void)me; 
+  (void)me;
   setColors(ctx);
 
 #if defined(PBL_PLATFORM_EMERY)
+  if (active_display_metric == MODE_NONE) {
+    return;
+  }
   if (active_display_metric == MODE_WEATHER) {
 #endif
     static char temp_current[10] = "N/A  ";
@@ -273,14 +308,14 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
 
     graphics_draw_text(ctx, cond_current, climacons, GRect(2, SY(16), SY(34), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     graphics_draw_text(ctx, temp_current, fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24), GRect(2, SY(42), SY(36), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
-  
+
 #if defined(PBL_PLATFORM_EMERY)
   } else {
     static char metric_text[16] = "";
-    
+
     // Match the exact font size and weight of the Weather Temperature
     GFont metric_font = fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24);
-    
+
     // Set the drawing color to automatically match your Light/Dark theme
     GColor icon_color = settings.inverted ? GColorBlack : GColorWhite;
     graphics_context_set_fill_color(ctx, icon_color);
@@ -290,37 +325,37 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
     graphics_context_set_antialiased(ctx, true);
 
     // Establish the center coordinates for the icon drawing area
-    int cx = SY(25); 
+    int cx = SY(25);
 
-    if (active_display_metric == MODE_STEPS) { 
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_steps); 
-        int cy_steps = SY(28); 
-        
+    if (active_display_metric == MODE_STEPS) {
+        snprintf(metric_text, sizeof(metric_text), "%d", cached_steps);
+        int cy_steps = SY(28);
+
         // Draw Left Footprint
-        graphics_fill_rect(ctx, GRect(cx - 8, cy_steps, 6, 10), 3, GCornersAll); 
+        graphics_fill_rect(ctx, GRect(cx - 8, cy_steps, 6, 10), 3, GCornersAll);
         // Draw Right Footprint
-        graphics_fill_rect(ctx, GRect(cx + 2, cy_steps - 4, 6, 10), 3, GCornersAll); 
-    } 
-    else if (active_display_metric == MODE_HEART) { 
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm); 
-        int cy_heart = SY(26); 
+        graphics_fill_rect(ctx, GRect(cx + 2, cy_steps - 4, 6, 10), 3, GCornersAll);
+    }
+    else if (active_display_metric == MODE_HEART) {
+        snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
+        int cy_heart = SY(26);
         int r = 4;
-        
+
         // Draw Heart Lobes
-        graphics_fill_circle(ctx, GPoint(cx - r, cy_heart - r), r); 
-        graphics_fill_circle(ctx, GPoint(cx + r, cy_heart - r), r); 
-        
+        graphics_fill_circle(ctx, GPoint(cx - r, cy_heart - r), r);
+        graphics_fill_circle(ctx, GPoint(cx + r, cy_heart - r), r);
+
         // Fill the 1px center gap to make a perfect pixel heart
-        graphics_fill_rect(ctx, GRect(cx - r, cy_heart - r, r*2 + 1, r + 1), 0, GCornerNone); 
-        
+        graphics_fill_rect(ctx, GRect(cx - r, cy_heart - r, r*2 + 1, r + 1), 0, GCornerNone);
+
         // Draw the bottom triangle of the heart using stacked horizontal lines
         for (int i = 0; i <= 8; i++) {
             graphics_draw_line(ctx, GPoint(cx - 8 + i, cy_heart + 1 + i), GPoint(cx + 8 - i, cy_heart + 1 + i));
         }
-    } 
-    else if (active_display_metric == MODE_SLEEP) { 
-        snprintf(metric_text, sizeof(metric_text), "%dh %dm", cached_sleep_hours, cached_sleep_mins); 
-        
+    }
+    else if (active_display_metric == MODE_SLEEP) {
+        snprintf(metric_text, sizeof(metric_text), "%dh %dm", cached_sleep_hours, cached_sleep_mins);
+
         // Draw Moon using the weather font, pushed down to SY(20) to match
         graphics_draw_text(ctx, "N", climacons, GRect(0, SY(20), SY(50), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     }
@@ -332,7 +367,7 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
 }
 
 void splash_layer_update_callback(Layer *me, GContext* ctx) {
-  (void)me; 
+  (void)me;
   setColors(ctx);
   graphics_draw_text(ctx, "Timely 2", fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD), GRect(0, 0, device_width, SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
   graphics_draw_text(ctx, CONFIG_VERSION, fonts_get_system_font(FONT_KEY_GOTHIC_28), GRect(0, SY(32), device_width, SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
@@ -343,10 +378,10 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
   int mon = currentTime->tm_mon;
   int year = currentTime->tm_year + 1900;
   int daysThisMonth = daysInMonth(mon, year);
-  int specialDay = currentTime->tm_wday - settings.dayOfWeekOffset; 
-  
-  int show_last = 1; 
-  int show_next = 1; 
+  int specialDay = currentTime->tm_wday - settings.dayOfWeekOffset;
+
+  int show_last = 1;
+  int show_next = 1;
   switch ( adv_settings.week_pattern ) {
     case 0: break;
     case 1: show_last = 2; show_next = 0; break;
@@ -354,22 +389,22 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
   }
 
   int calendar[21];
-  int cellNum = 0;   
+  int cellNum = 0;
   int daysVisPrevMonth = 0;
   int daysVisNextMonth = 0;
-  int daysPriorToToday = specialDay; 
-  int daysAfterToday   = (6 - specialDay) % 7; 
+  int daysPriorToToday = specialDay;
+  int daysAfterToday   = (6 - specialDay) % 7;
 
-  if (currentTime->tm_wday < settings.dayOfWeekOffset) { 
-      daysPriorToToday += 7 * (show_last+1); 
+  if (currentTime->tm_wday < settings.dayOfWeekOffset) {
+      daysPriorToToday += 7 * (show_last+1);
       specialDay += 7;
   } else {
-    daysPriorToToday += 7 * show_last; 
+    daysPriorToToday += 7 * show_last;
   }
-  daysAfterToday += 7 * show_next; 
+  daysAfterToday += 7 * show_next;
 
   if ( daysPriorToToday >= currentTime->tm_mday ) {
-    int daysInPrevMonth = daysInMonth(mon - 1,year); 
+    int daysInPrevMonth = daysInMonth(mon - 1,year);
     daysVisPrevMonth = daysPriorToToday - currentTime->tm_mday + 1;
     for (int i = 0; i < daysVisPrevMonth; i++, cellNum++ ) {
       calendar[cellNum] = daysInPrevMonth + i - daysVisPrevMonth + 1;
@@ -397,13 +432,13 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
     calendar[cellNum] = i + 1;
   }
 
-  #define CAL_DAYS   7   
-  #define CAL_GAP    1   
-  #define CAL_LEFT   2   
-  int cal_height = SY(18);  
+  #define CAL_DAYS   7
+  #define CAL_GAP    1
+  #define CAL_LEFT   2
+  int cal_height = SY(18);
   int cal_width = (device_width - 2 * CAL_LEFT) / CAL_DAYS;
-  int weeks  =  3;  
-      
+  int weeks  =  3;
+
   GFont current = cal_normal;
   int font_vert_offset = 0;
 
@@ -435,7 +470,7 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
   font_vert_offset = 0;
   int week = 0;
   int specialRow = show_last+1;
-  
+
   for (int row = 1; row <= 3; row++) {
     week++;
     for (int col = 0; col < CAL_DAYS; col++) {
@@ -464,69 +499,69 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
 
 void update_date_text() {
   const char *datestr[] = {
-    "%m.%d.%Y", "%m-%d-%Y", "%m/%d/%Y", "%m %d %Y", "%m%d%Y", 
-    "%m.%d.%y", "%m-%d-%y", "%m/%d/%y", "%m %d %y", "%m%d%y", 
-    "%m.%e.%Y", "%m-%e-%Y", "%m/%e/%Y", "%m %e %Y", "%m%e%Y", 
-    "%m.%e.%y", "%m-%e-%y", "%m/%e/%y", "%m %e %y", "%m%e%y", 
-    "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%Y", "%d %m %Y", "%d%m%Y", 
-    "%d.%m.%y", "%d-%m-%y", "%d/%m/%y", "%d %m %y", "%d%m%y", 
-    "%e.%m.%Y", "%e-%m-%Y", "%e/%m/%Y", "%e %m %Y", "%e%m%y", 
-    "%e.%m.%y", "%e-%m-%y", "%e/%m/%y", "%e %m %y", "%e%m%y", 
-    "%Y.%m.%d", "%Y-%m-%d", "%Y/%m/%d", "%Y %m %d", "%Y%m%d", 
-    "%y.%m.%d", "%y-%m-%d", "%y/%m/%d", "%y %m %d", "%y%m%d", 
-    "%Y.%m.%e", "%Y-%m-%e", "%Y/%m/%e", "%Y %m %e", "%Y%m%e", 
-    "%y.%m.%e", "%y-%m-%e", "%y/%m/%e", "%y %m %e", "%y%m%e", 
+    "%m.%d.%Y", "%m-%d-%Y", "%m/%d/%Y", "%m %d %Y", "%m%d%Y",
+    "%m.%d.%y", "%m-%d-%y", "%m/%d/%y", "%m %d %y", "%m%d%y",
+    "%m.%e.%Y", "%m-%e-%Y", "%m/%e/%Y", "%m %e %Y", "%m%e%Y",
+    "%m.%e.%y", "%m-%e-%y", "%m/%e/%y", "%m %e %y", "%m%e%y",
+    "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%Y", "%d %m %Y", "%d%m%Y",
+    "%d.%m.%y", "%d-%m-%y", "%d/%m/%y", "%d %m %y", "%d%m%y",
+    "%e.%m.%Y", "%e-%m-%Y", "%e/%m/%Y", "%e %m %Y", "%e%m%y",
+    "%e.%m.%y", "%e-%m-%y", "%e/%m/%y", "%e %m %y", "%e%m%y",
+    "%Y.%m.%d", "%Y-%m-%d", "%Y/%m/%d", "%Y %m %d", "%Y%m%d",
+    "%y.%m.%d", "%y-%m-%d", "%y/%m/%d", "%y %m %d", "%y%m%d",
+    "%Y.%m.%e", "%Y-%m-%e", "%Y/%m/%e", "%Y %m %e", "%Y%m%e",
+    "%y.%m.%e", "%y-%m-%e", "%y/%m/%e", "%y %m %e", "%y%m%e",
   };
   char date_text[24];
   static char date_string[64];
 
-  if (settings.date_format < 195) { 
+  if (settings.date_format < 195) {
     char date_text_2[24];
     switch ( settings.date_format ) {
-    case 0: 
-      strftime(date_text, sizeof(date_text), "%d, %Y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s", lang_months.monthsNames[currentTime->tm_mon], date_text); 
+    case 0:
+      strftime(date_text, sizeof(date_text), "%d, %Y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s", lang_months.monthsNames[currentTime->tm_mon], date_text);
       break;
-    case 1: 
-      strftime(date_text, sizeof(date_text), "%d, '%y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s", lang_months.monthsNames[currentTime->tm_mon], date_text); 
+    case 1:
+      strftime(date_text, sizeof(date_text), "%d, '%y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s", lang_months.monthsNames[currentTime->tm_mon], date_text);
       break;
-    case 2: 
-      strftime(date_text, sizeof(date_text), "%d, %Y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s", lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text); 
+    case 2:
+      strftime(date_text, sizeof(date_text), "%d, %Y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s", lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text);
       break;
-    case 3: 
-      strftime(date_text, sizeof(date_text), "%d, '%y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s", lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text); 
+    case 3:
+      strftime(date_text, sizeof(date_text), "%d, '%y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s", lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text);
       break;
-    case 11: 
-      strftime(date_text, sizeof(date_text), "%d", currentTime); 
-      strftime(date_text_2, sizeof(date_text_2), "%Y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_months.monthsNames[currentTime->tm_mon], date_text_2); 
+    case 11:
+      strftime(date_text, sizeof(date_text), "%d", currentTime);
+      strftime(date_text_2, sizeof(date_text_2), "%Y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_months.monthsNames[currentTime->tm_mon], date_text_2);
       break;
-    case 12: 
-      strftime(date_text, sizeof(date_text), "%d", currentTime); 
-      strftime(date_text_2, sizeof(date_text_2), "'%y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_months.monthsNames[currentTime->tm_mon], date_text_2); 
+    case 12:
+      strftime(date_text, sizeof(date_text), "%d", currentTime);
+      strftime(date_text_2, sizeof(date_text_2), "'%y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_months.monthsNames[currentTime->tm_mon], date_text_2);
       break;
-    case 13: 
-      strftime(date_text, sizeof(date_text), "%d", currentTime); 
-      strftime(date_text_2, sizeof(date_text_2), "%Y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text_2); 
+    case 13:
+      strftime(date_text, sizeof(date_text), "%d", currentTime);
+      strftime(date_text_2, sizeof(date_text_2), "%Y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text_2);
       break;
-    case 14: 
-      strftime(date_text, sizeof(date_text), "%d", currentTime); 
-      strftime(date_text_2, sizeof(date_text_2), "'%y", currentTime); 
-      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text_2); 
+    case 14:
+      strftime(date_text, sizeof(date_text), "%d", currentTime);
+      strftime(date_text_2, sizeof(date_text_2), "'%y", currentTime);
+      snprintf(date_string, sizeof(date_string), "%s %s %s", date_text, lang_gen.abbrMonthsNames[currentTime->tm_mon], date_text_2);
       break;
     }
-  } else { 
-    if ((settings.date_format >= 195) && (settings.date_format <= 254)) { 
+  } else {
+    if ((settings.date_format >= 195) && (settings.date_format <= 254)) {
       strftime(date_text, sizeof(date_text), datestr[settings.date_format-195], currentTime);
     } else if (settings.date_format==255) {
-      strftime(date_text, sizeof(date_text), settings.strftime_format, currentTime);  
+      strftime(date_text, sizeof(date_text), settings.strftime_format, currentTime);
     }
-    snprintf(date_string, sizeof(date_string), "%s", date_text); 
+    snprintf(date_string, sizeof(date_string), "%s", date_text);
   }
   text_layer_set_text(date_layer, date_string);
 }
@@ -559,7 +594,7 @@ void update_month_text(TextLayer *which_layer) {
 
 void update_week_text(TextLayer *which_layer) {
   static char week_text[] = "W00";
-  char week_format[] = "W%V"; 
+  char week_format[] = "W%V";
   if (settings.week_format == 1) {
     week_format[2] = 'U';
   } else if (settings.week_format == 2) {
@@ -571,14 +606,14 @@ void update_week_text(TextLayer *which_layer) {
 
 void update_ampm_text(TextLayer *which_layer) {
   if (currentTime->tm_hour < 12 ) {
-    text_layer_set_text(which_layer, lang_gen.abbrTime[0]); 
+    text_layer_set_text(which_layer, lang_gen.abbrTime[0]);
   } else {
-    text_layer_set_text(which_layer, lang_gen.abbrTime[1]); 
+    text_layer_set_text(which_layer, lang_gen.abbrTime[1]);
   }
 }
 
 void update_seconds_text(TextLayer *which_layer) {
-  static char seconds_text[] = "00"; 
+  static char seconds_text[] = "00";
   strftime(seconds_text, sizeof(seconds_text), "%S", currentTime);
   text_layer_set_text(which_layer, seconds_text);
 }
@@ -594,7 +629,7 @@ char * get_dliy_text() {
   int daysThisFeb = daysInMonth(1, currentTime->tm_year + 1900);
   int daysThisYear = 365;
   if (daysThisFeb == 29) { daysThisYear = 366; }
-  int daysSinceJanFirst = currentTime->tm_yday; 
+  int daysSinceJanFirst = currentTime->tm_yday;
   int daysLeftThisYear = daysThisYear - daysSinceJanFirst - 1;
   snprintf(dliy_text, sizeof(dliy_text), "R%03d", daysLeftThisYear);
   return dliy_text;
@@ -727,7 +762,7 @@ void statusbar_visible() {
 }
 
 void toggle_weather() {
-  if (adv_settings.weather_update) {
+  if (complication_visible()) {
     text_layer_set_text_alignment(time_layer, GTextAlignmentRight);
     layer_set_hidden(weather_layer, false);
   } else {
@@ -752,24 +787,24 @@ void toggle_statusbar() {
   if (showing_statusbar) {
     layer_set_hidden(statusbar, false);
     layer_add_child(datetime_layer, text_layer_get_layer(date_layer));
-    
-    if (adv_settings.weather_update && (settings.show_day || settings.show_week || settings.show_am_pm)) {
+
+    if (complication_visible() && (settings.show_day || settings.show_week || settings.show_am_pm)) {
       text_layer_set_text_alignment(date_layer, GTextAlignmentRight);
       update_battery_text_size(true);
     } else {
       text_layer_set_text_alignment(date_layer, GTextAlignmentCenter);
-      update_battery_text_size(false); 
+      update_battery_text_size(false);
     }
-    
+
     layer_add_child(statusbar, bitmap_layer_get_layer(bmp_charging_layer));
     layer_add_child(statusbar, battery_layer);
-    
+
   } else {
     layer_set_hidden(statusbar, true);
     layer_add_child(slot_status, text_layer_get_layer(date_layer));
     text_layer_set_text_alignment(date_layer, GTextAlignmentCenter);
-    update_battery_text_size(false); 
-    
+    update_battery_text_size(false);
+
     layer_add_child(datetime_layer, bitmap_layer_get_layer(bmp_charging_layer));
     layer_add_child(datetime_layer, battery_layer);
   }
@@ -778,7 +813,7 @@ void toggle_statusbar() {
 
 void battery_layer_update_callback(Layer *me, GContext* ctx) {
   setColors(ctx);
-  
+
   graphics_draw_rect(ctx, GRect(stat_batt_left, s_batt_top, s_batt_width, s_batt_height));
   graphics_draw_rect(ctx, GRect(stat_batt_left + s_batt_width - 1,
                                 s_batt_top + (s_batt_height - s_batt_nib_height)/2,
@@ -795,7 +830,7 @@ void battery_layer_update_callback(Layer *me, GContext* ctx) {
   char batt_str[5];
   snprintf(batt_str, sizeof(batt_str), "%d", battery_percent);
   GFont batt_font = fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_18_BOLD : FONT_KEY_GOTHIC_14);
-  
+
   int text_y_offset = (device_height > 168) ? 3 : 2;
   GRect tb = GRect(stat_batt_left, s_batt_top - text_y_offset, s_batt_width, s_batt_height + 4);
 
@@ -816,6 +851,7 @@ static void request_weather(void *data) {
   (void)data;
   // A fired AppTimer is no longer valid. Clear the handle before any early return.
   weather_request = NULL;
+  if (!weather_needed()) return;
 
   DictionaryIterator *iter = NULL;
   AppMessageResult result = app_message_outbox_begin(&iter);
@@ -831,7 +867,7 @@ static void request_weather(void *data) {
 }
 
 static void schedule_weather_request(uint32_t delay_ms) {
-  if (!adv_settings.weather_update || weather_request != NULL) return;
+  if (!weather_needed() || weather_request != NULL) return;
   weather_request = app_timer_register(delay_ms, &request_weather, NULL);
 }
 
@@ -863,22 +899,22 @@ static void watch_version_send(void *data) {
   if (dict_write_uint8(iter, MESSAGE_KEY_message_type, MSG_VAL_SEND_WATCH_VERSION) != DICT_OK) return;
   if (dict_write_uint8(iter, MESSAGE_KEY_send_watch_version, settings.version) != DICT_OK) return;
   if (dict_write_cstring(iter, MESSAGE_KEY_send_config_version, CONFIG_VERSION) != DICT_OK) return;
-  
+
   app_message_outbox_send();
 }
 
 void set_status_charging_icon() {
-  if (battery_charging) { 
+  if (battery_charging) {
     layer_set_hidden(bitmap_layer_get_layer(bmp_charging_layer), false);
     bitmap_layer_set_bitmap(bmp_charging_layer, image_charging_icon);
-  } else { 
+  } else {
     if (dnd_period_active) {
       layer_set_hidden(bitmap_layer_get_layer(bmp_charging_layer), false);
       bitmap_layer_set_bitmap(bmp_charging_layer, image_dnd_icon);
     } else {
-      if (battery_plugged) { 
+      if (battery_plugged) {
         layer_set_hidden(bitmap_layer_get_layer(bmp_charging_layer), true);
-      } else { 
+      } else {
         if (settings.vibe_hour && vibe_period_active) {
           layer_set_hidden(bitmap_layer_get_layer(bmp_charging_layer), false);
           bitmap_layer_set_bitmap(bmp_charging_layer, image_hourvibe_icon);
@@ -893,9 +929,9 @@ void set_status_charging_icon() {
 static void toggle_slot_bottom(void *data) {
   static Layer* last = NULL;
   Layer* which = (Layer*)data;
-  if (last != NULL) { layer_set_hidden(last, true); } 
-  last = which; 
-  if (last != NULL) { layer_set_hidden(last, false); } 
+  if (last != NULL) { layer_set_hidden(last, true); }
+  last = which;
+  if (last != NULL) { layer_set_hidden(last, false); }
   bottom_toggle = NULL;
 }
 
@@ -918,26 +954,26 @@ void generate_vibe(uint32_t vibe_pattern_number) {
   case 0: return;
   case 1: vibes_short_pulse(); break;
   case 2: vibes_double_pulse(); break;
-  case 3: 
+  case 3:
     vibes_enqueue_custom_pattern( (VibePattern) {
       .durations = (uint32_t []) {200, 100, 200, 100, 200},
       .num_segments = 5
     } );
     break;
   case 4: vibes_long_pulse(); break;
-  case 5: 
+  case 5:
     vibes_enqueue_custom_pattern( (VibePattern) {
       .durations = (uint32_t []) {50, 200, 50, 200, 50, 200, 50},
       .num_segments = 7
     } );
     break;
-  case 6: 
+  case 6:
     vibes_enqueue_custom_pattern( (VibePattern) {
       .durations = (uint32_t []) {100, 200, 100, 200, 100, 200, 100},
       .num_segments = 7
     } );
     break;
-  case 7: 
+  case 7:
     vibes_enqueue_custom_pattern( (VibePattern) {
       .durations = (uint32_t []) {500, 250, 500, 250, 500, 250, 500},
       .num_segments = 7
@@ -984,7 +1020,7 @@ static void handle_bluetooth(bool connected) {
     update_connection();
     if (bluetooth_connected && (timezone_displayed() || settings.track_battery)) {
       // This reconnect ping refreshes timezone when visible and also lets
-      // PebbleKit JS force an Android phone-battery sync when enabled.
+      // PebbleKit JS force a fresh phone-battery sync when enabled.
       schedule_timezone_request(5000);
     }
   }
@@ -1015,11 +1051,11 @@ bool period_check(uint8_t start_incr, uint8_t stop_incr, bool retval_on_equal) {
   bool inside_period = false;
   uint8_t current_min_incr = (currentTime->tm_min - (currentTime->tm_min%10))/10;
   uint8_t current_incr = currentTime->tm_hour * 6 + current_min_incr;
-  if (start_incr > stop_incr) { 
+  if (start_incr > stop_incr) {
     if (current_incr >= start_incr || current_incr <= stop_incr) {
       inside_period = true;
     }
-  } else { 
+  } else {
     if (current_incr >= start_incr && current_incr <= stop_incr) {
       inside_period = true;
     }
@@ -1060,7 +1096,7 @@ static void window_load(Window *window) {
 
   Layer *window_layer = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(window_layer);
-  
+
   device_width       = bounds.size.w;
   device_height      = bounds.size.h;
 
@@ -1071,7 +1107,7 @@ static void window_load(Window *window) {
   s_batt_height      = STAT_BATT_HEIGHT   * device_height / 168;
   s_batt_nib_height  = STAT_BATT_NIB_HEIGHT * device_height / 168;
   s_batt_width       = STAT_BATT_WIDTH    * device_width  / 144;
-  
+
   layout_slot_height = (device_height - s_slot_top_height) / 2;
   int layout_slot_bot = s_slot_top_height + layout_slot_height;
   stat_batt_left     = device_width - s_batt_width - STAT_BATT_NIB_WIDTH - 1;
@@ -1093,7 +1129,7 @@ static void window_load(Window *window) {
 
   bmp_connection_layer = bitmap_layer_create( GRect((device_width / 2) - 10, STAT_BT_ICON_TOP, 20, 20) );
   layer_add_child(statusbar, bitmap_layer_get_layer(bmp_connection_layer));
-  
+
   image_connection_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BT_LINKED_ICON);
   image_noconnection_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BT_UNLINK_ICON);
 
@@ -1123,12 +1159,12 @@ static void window_load(Window *window) {
   layer_set_update_proc(splash_layer, splash_layer_update_callback);
   layer_add_child(slot_bot, splash_layer);
 
-  toggle_slot_bottom((void*)splash_layer);  
-  bottom_toggle = app_timer_register(2000, &toggle_slot_bottom, (void*)calendar_layer); 
+  toggle_slot_bottom((void*)splash_layer);
+  bottom_toggle = app_timer_register(2000, &toggle_slot_bottom, (void*)calendar_layer);
 
-  date_layer = text_layer_create( GRect(REL_CLOCK_DATE_LEFT, REL_CLOCK_DATE_TOP, device_width - 4, SY(REL_CLOCK_DATE_HEIGHT)) ); 
+  date_layer = text_layer_create( GRect(REL_CLOCK_DATE_LEFT, REL_CLOCK_DATE_TOP, device_width - 4, SY(REL_CLOCK_DATE_HEIGHT)) );
   set_layer_attr_sfont(date_layer, device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24, GTextAlignmentCenter);
-  position_date_layer(); 
+  position_date_layer();
   update_date_text();
   layer_add_child(datetime_layer, text_layer_get_layer(date_layer));
 
@@ -1146,7 +1182,7 @@ static void window_load(Window *window) {
 #endif
 
   toggle_weather();
-  position_time_layer(); 
+  position_time_layer();
   update_time_text();
   layer_add_child(datetime_layer, text_layer_get_layer(time_layer));
 
@@ -1157,9 +1193,9 @@ static void window_load(Window *window) {
     layer_set_hidden(text_layer_get_layer(week_layer), true);
   }
 
-  day_layer = text_layer_create( GRect(4, SY(REL_CLOCK_SUBTEXT_TOP), device_width - 4, SY(18)) ); 
+  day_layer = text_layer_create( GRect(4, SY(REL_CLOCK_SUBTEXT_TOP), device_width - 4, SY(18)) );
   set_layer_attr_sfont(day_layer, device_height > 168 ? FONT_KEY_GOTHIC_18 : FONT_KEY_GOTHIC_14, GTextAlignmentCenter);
-  position_day_layer(); 
+  position_day_layer();
   layer_add_child(datetime_layer, text_layer_get_layer(day_layer));
   if ( settings.show_day == 0 ) {
     layer_set_hidden(text_layer_get_layer(day_layer), true);
@@ -1174,28 +1210,28 @@ static void window_load(Window *window) {
 
   update_datetime_subtext();
 
-  text_connection_layer = text_layer_create( GRect(20+STAT_BT_ICON_LEFT, 0, stat_batt_left - (20 + STAT_BT_ICON_LEFT), SY(22)) ); 
+  text_connection_layer = text_layer_create( GRect(20+STAT_BT_ICON_LEFT, 0, stat_batt_left - (20 + STAT_BT_ICON_LEFT), SY(22)) );
   set_layer_attr_sfont(text_connection_layer, device_height > 168 ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18, GTextAlignmentLeft);
   update_connection();
   position_connection_layer();
-  
+
   layer_add_child(statusbar, text_layer_get_layer(text_connection_layer));
-  
+
   text_phone_battery_layer = text_layer_create( GRect(4, s_batt_top - 3, 64, s_batt_height + 4) );
   set_layer_attr_sfont(text_phone_battery_layer, FONT_KEY_GOTHIC_18_BOLD, GTextAlignmentLeft);
 
-  
   if (persist_exists(PK_PHONE_BATT)) {
+    cached_phone_battery = (int8_t)persist_read_int(PK_PHONE_BATT);
     static char pb_text[10];
-    snprintf(pb_text, sizeof(pb_text), "P: %d%%", (int)persist_read_int(PK_PHONE_BATT));
+    snprintf(pb_text, sizeof(pb_text), "P: %d%%", cached_phone_battery);
     text_layer_set_text(text_phone_battery_layer, pb_text);
   } else {
     text_layer_set_text(text_phone_battery_layer, "P: --%");
   }
-  
+
   layer_add_child(statusbar, text_layer_get_layer(text_phone_battery_layer));
-  
-  toggle_phone_battery_display(); 
+
+  toggle_phone_battery_display();
 
   set_language_fonts();
 
@@ -1251,6 +1287,11 @@ static void deinit(void) {
   if (timezone_request != NULL) { app_timer_cancel(timezone_request); timezone_request = NULL; }
   if (bottom_toggle != NULL) { app_timer_cancel(bottom_toggle); bottom_toggle = NULL; }
 
+  if (cached_phone_battery >= 0 &&
+      (!persist_exists(PK_PHONE_BATT) || persist_read_int(PK_PHONE_BATT) != cached_phone_battery)) {
+    persist_write_int(PK_PHONE_BATT, cached_phone_battery);
+  }
+
 #if defined(PBL_PLATFORM_EMERY)
   if (cached_bpm > 0) {
     persist_write_int(PK_CACHED_BPM, cached_bpm);
@@ -1298,10 +1339,12 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
       weather.current = 999;
       weather.condition[0] = 'h';
       weather.condition[1] = '\0';
-      layer_mark_dirty(weather_layer);
+      if (complication_visible() && active_display_metric == MODE_WEATHER) {
+        layer_mark_dirty(weather_layer);
+      }
     }
   }
-  if (bluetooth_connected && adv_settings.weather_update) {
+  if (bluetooth_connected && weather_needed()) {
     if ((currentTime->tm_min + 60) % adv_settings.weather_update == 0) {
       schedule_weather_request(1000);
     } else if (weather.current == 999 && weather.requests < 5 &&
@@ -1310,19 +1353,19 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
       // PebbleKit JS already applies its own five-minute network backoff.
       schedule_weather_request(1000);
     }
-  } 
+  }
 
 #if defined(PBL_PLATFORM_EMERY)
   // Rotate first at the top of the hour so the newly selected metric is
   // refreshed immediately instead of briefly showing an hour-old cache.
   bool complication_changed = false;
   if ((units_changed & HOUR_UNIT) && complication_mode == MODE_ROTATE) {
-    active_display_metric = (active_display_metric + 1) % 4;
+    active_display_metric = next_rotated_metric(active_display_metric);
     complication_changed = true;
   }
 
   bool health_changed = false;
-  if (active_display_metric != MODE_WEATHER) {
+  if (active_display_metric != MODE_WEATHER && active_display_metric != MODE_NONE) {
     health_changed = update_health_cache();
   }
 
@@ -1339,7 +1382,7 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
     }
     update_datetime_subtext();
     if (settings.vibe_hour && vibe_period_active) {
-      generate_vibe(settings.vibe_hour); 
+      generate_vibe(settings.vibe_hour);
     }
   }
 
@@ -1366,11 +1409,11 @@ void handle_second_tick(struct tm *tick_time, TimeUnits units_changed)
 
 static int need_second_tick_handler(void) {
   if ((settings.show_week == 6) || (settings.show_am_pm == 6)) { return 1; }
-  return 0; 
+  return 0;
 }
 
 static void switch_tick_handler(void) {
-  tick_timer_service_unsubscribe(); 
+  tick_timer_service_unsubscribe();
   seconds_shown = need_second_tick_handler();
   if (seconds_shown) {
     tick_timer_service_subscribe(SECOND_UNIT, &handle_second_tick);
@@ -1389,322 +1432,367 @@ void my_out_fail_handler(DictionaryIterator *failed, AppMessageResult reason, vo
 }
 
 void in_js_ready_handler(DictionaryIterator *received, void *context) {
-    // The JS ready packet already carries the current timezone offset.
-    in_timezone_handler(received, context);
-    watch_version_send(NULL);
-    schedule_weather_request(3000); 
+  // The JS ready packet already carries the current timezone offset.
+  in_timezone_handler(received, context);
+  watch_version_send(NULL);
+  schedule_weather_request(3000);
 }
 
 void in_weather_handler(DictionaryIterator *received, void *context) {
-    Tuple *temp_key = dict_find(received, MESSAGE_KEY_weather_temp);
-    Tuple *cond_key = dict_find(received, MESSAGE_KEY_weather_cond);
-    
-    if (temp_key != NULL && temp_key->value->int16 != 999) { 
-      weather.current = temp_key->value->int16; 
-      if (cond_key != NULL) { 
-        snprintf(weather.condition, sizeof(weather.condition), "%s", cond_key->value->cstring); 
-      }
-      weather.requests = 0;
-      weather.failures = 0;
-      weather_timestamp = time(NULL);
-    } else {
-      weather.failures++;
+  Tuple *temp_key = dict_find(received, MESSAGE_KEY_weather_temp);
+  Tuple *cond_key = dict_find(received, MESSAGE_KEY_weather_cond);
+
+  if (temp_key != NULL && temp_key->value->int16 != 999) {
+    weather.current = temp_key->value->int16;
+    if (cond_key != NULL) {
+      snprintf(weather.condition, sizeof(weather.condition), "%s", cond_key->value->cstring);
     }
-    
+    weather.requests = 0;
+    weather.failures = 0;
+    weather_timestamp = time(NULL);
+  } else {
+    weather.failures++;
+  }
+
+  if (complication_visible()) {
     layer_mark_dirty(weather_layer);
+  }
 }
 
 void in_timezone_handler(DictionaryIterator *received, void *context) {
-    Tuple *tz_offset = dict_find(received, MESSAGE_KEY_timezone_offset);
-    if (tz_offset != NULL) {
-      timezone_offset = tz_offset->value->int8;
-      update_datetime_subtext();
-    }
+  Tuple *tz_offset = dict_find(received, MESSAGE_KEY_timezone_offset);
+  if (tz_offset != NULL) {
+    timezone_offset = tz_offset->value->int8;
+    update_datetime_subtext();
+  }
 }
 
 void in_configuration_handler(DictionaryIterator *received, void *context) {
-    
-#if defined(PBL_PLATFORM_EMERY)
-    Tuple *comp_mode = dict_find(received, MESSAGE_KEY_complication_mode);
-    if (comp_mode != NULL) {
-      complication_mode = get_int(comp_mode);
-      persist_write_int(PK_COMPLICATION_MODE, complication_mode);
-      
-      if (complication_mode != MODE_ROTATE) {
-        active_display_metric = complication_mode;
-        if (active_display_metric != MODE_WEATHER) {
-          update_health_cache();
-        }
+  // Fast path for JS ready's battery-capability sync (only sends track_battery).
+  if (dict_find(received, MESSAGE_KEY_language) == NULL &&
+      dict_find(received, MESSAGE_KEY_style_inv) == NULL) {
+    Tuple *track_only = dict_find(received, MESSAGE_KEY_track_battery);
+    if (track_only != NULL) {
+      uint8_t next_track = (uint8_t)get_int(track_only);
+      if (settings.track_battery != next_track) {
+        settings.track_battery = next_track;
+        toggle_phone_battery_display();
+        persist_write_data(PK_SETTINGS, &settings, sizeof(settings));
       }
+      return;
+    }
+  }
+
+#if defined(PBL_PLATFORM_EMERY)
+  Tuple *comp_mode = dict_find(received, MESSAGE_KEY_complication_mode);
+  if (comp_mode != NULL) {
+    int32_t requested_mode = get_int(comp_mode);
+    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_NONE) {
+      complication_mode = (uint8_t)requested_mode;
+      persist_write_int(PK_COMPLICATION_MODE, complication_mode);
+
+      if (complication_mode == MODE_ROTATE) {
+        if (active_display_metric >= 4 ||
+            (active_display_metric == MODE_WEATHER && adv_settings.weather_update == 0)) {
+          active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
+        }
+      } else {
+        active_display_metric = complication_mode;
+      }
+
+      if (active_display_metric != MODE_WEATHER && active_display_metric != MODE_NONE) {
+        update_health_cache();
+      }
+
+      if (!weather_needed() && weather_request != NULL) {
+        app_timer_cancel(weather_request);
+        weather_request = NULL;
+      }
+
       layer_mark_dirty(weather_layer);
     }
+  }
 
-    Tuple *tap_t = dict_find(received, MESSAGE_KEY_tap_to_cycle);
-    if (tap_t != NULL) {
-      tap_to_cycle = (get_int(tap_t) != 0);
-      persist_write_bool(PK_TAP_TO_CYCLE, tap_to_cycle);
-    }
+  Tuple *tap_t = dict_find(received, MESSAGE_KEY_tap_to_cycle);
+  if (tap_t != NULL) {
+    tap_to_cycle = (get_int(tap_t) != 0);
+    persist_write_bool(PK_TAP_TO_CYCLE, tap_to_cycle);
+  }
 #endif
-    
-    Tuple *debugging = dict_find(received, MESSAGE_KEY_debugging_on);
-    if (debugging != NULL) {
-      debug.general = (get_int(debugging) != 0);
+
+  Tuple *debugging = dict_find(received, MESSAGE_KEY_debugging_on);
+  if (debugging != NULL) {
+    debug.general = (get_int(debugging) != 0);
+  }
+
+  Tuple *debuglang = dict_find(received, MESSAGE_KEY_debuglang_on);
+  if (debuglang != NULL) {
+    debug.language = (get_int(debuglang) != 0);
+  }
+
+  Tuple *style_inv = dict_find(received, MESSAGE_KEY_style_inv);
+  if (style_inv != NULL) {
+    settings.inverted = get_int(style_inv);
+    GColor t_color = settings.inverted ? GColorBlack : GColorWhite;
+    window_set_background_color(window, settings.inverted ? GColorWhite : GColorBlack);
+    text_layer_set_text_color(date_layer, t_color);
+    text_layer_set_text_color(time_layer, t_color);
+    text_layer_set_text_color(week_layer, t_color);
+    text_layer_set_text_color(day_layer, t_color);
+    text_layer_set_text_color(ampm_layer, t_color);
+    text_layer_set_text_color(text_connection_layer, t_color);
+    text_layer_set_text_color(text_phone_battery_layer, t_color);
+    handle_battery(battery_state_service_peek());
+    layer_mark_dirty(window_get_root_layer(window));
+  }
+
+  Tuple *style_day_inv = dict_find(received, MESSAGE_KEY_style_day_inv);
+  if (style_day_inv != NULL) {
+    settings.day_invert = get_int(style_day_inv);
+  }
+
+  Tuple *style_grid = dict_find(received, MESSAGE_KEY_style_grid);
+  if (style_grid != NULL) {
+    settings.grid = get_int(style_grid);
+  }
+
+  Tuple *vibe_hour = dict_find(received, MESSAGE_KEY_vibe_hour);
+  if (vibe_hour != NULL) {
+    settings.vibe_hour = get_int(vibe_hour);
+    set_status_charging_icon();
+  }
+
+  Tuple *INTL_DOWO = dict_find(received, MESSAGE_KEY_intl_dowo);
+  if (INTL_DOWO != NULL) {
+    settings.dayOfWeekOffset = get_int(INTL_DOWO);
+  }
+
+  Tuple *FMT_DATE = dict_find(received, MESSAGE_KEY_intl_fmt_date);
+  if (FMT_DATE != NULL) {
+    settings.date_format = get_int(FMT_DATE);
+  }
+
+  Tuple *style_week = dict_find(received, MESSAGE_KEY_style_week);
+  if (style_week != NULL) {
+    settings.show_week = get_int(style_week);
+    if ( settings.show_week ) {
+      layer_set_hidden(text_layer_get_layer(week_layer), false);
+    } else {
+      layer_set_hidden(text_layer_get_layer(week_layer), true);
     }
+  }
 
-    Tuple *debuglang = dict_find(received, MESSAGE_KEY_debuglang_on);
-    if (debuglang != NULL) {
-      debug.language = (get_int(debuglang) != 0);
+  Tuple *FMT_WEEK = dict_find(received, MESSAGE_KEY_intl_fmt_week);
+  if (FMT_WEEK != NULL) {
+    settings.week_format = get_int(FMT_WEEK);
+  }
+
+  Tuple *style_day = dict_find(received, MESSAGE_KEY_style_day);
+  if (style_day != NULL) {
+    settings.show_day = get_int(style_day);
+    if ( settings.show_day ) {
+      layer_set_hidden(text_layer_get_layer(day_layer), false);
+    } else {
+      layer_set_hidden(text_layer_get_layer(day_layer), true);
     }
+  }
 
-    Tuple *style_inv = dict_find(received, MESSAGE_KEY_style_inv);
-    if (style_inv != NULL) {
-      settings.inverted = get_int(style_inv);
-      GColor t_color = settings.inverted ? GColorBlack : GColorWhite;
-      window_set_background_color(window, settings.inverted ? GColorWhite : GColorBlack);
-      text_layer_set_text_color(date_layer, t_color);
-      text_layer_set_text_color(time_layer, t_color);
-      text_layer_set_text_color(week_layer, t_color);
-      text_layer_set_text_color(day_layer, t_color);
-      text_layer_set_text_color(ampm_layer, t_color);
-      text_layer_set_text_color(text_connection_layer, t_color);
-      text_layer_set_text_color(text_phone_battery_layer, t_color);
-      layer_mark_dirty(window_get_root_layer(window));
-      handle_battery(battery_state_service_peek());
-      layer_mark_dirty(window_get_root_layer(window));
+  Tuple *style_am_pm = dict_find(received, MESSAGE_KEY_style_am_pm);
+  if (style_am_pm != NULL) {
+    settings.show_am_pm = get_int(style_am_pm);
+    if ( settings.show_am_pm ) {
+      layer_set_hidden(text_layer_get_layer(ampm_layer), false);
+    } else {
+      layer_set_hidden(text_layer_get_layer(ampm_layer), true);
     }
+  }
 
-    Tuple *style_day_inv = dict_find(received, MESSAGE_KEY_style_day_inv);
-    if (style_day_inv != NULL) {
-      settings.day_invert = get_int(style_day_inv);
-    }
+  if (need_second_tick_handler() != seconds_shown) {
+    switch_tick_handler();
+  }
 
-    Tuple *style_grid = dict_find(received, MESSAGE_KEY_style_grid);
-    if (style_grid != NULL) {
-      settings.grid = get_int(style_grid);
-    }
+  Tuple *VIBE_PAT_D = dict_find(received, MESSAGE_KEY_vibe_pat_disconnect);
+  if (VIBE_PAT_D != NULL) {
+    settings.vibe_pat_disconnect = get_int(VIBE_PAT_D);
+  }
+  Tuple *VIBE_PAT_C = dict_find(received, MESSAGE_KEY_vibe_pat_connect);
+  if (VIBE_PAT_C != NULL) {
+    settings.vibe_pat_connect = get_int(VIBE_PAT_C);
+  }
 
-    Tuple *vibe_hour = dict_find(received, MESSAGE_KEY_vibe_hour);
-    if (vibe_hour != NULL) {
-      settings.vibe_hour = get_int(vibe_hour);
-      set_status_charging_icon();
-    }
+  Tuple *track_battery = dict_find(received, MESSAGE_KEY_track_battery);
+  if (track_battery != NULL) {
+    settings.track_battery = get_int(track_battery);
+    toggle_phone_battery_display();
+  }
 
-    Tuple *INTL_DOWO = dict_find(received, MESSAGE_KEY_intl_dowo);
-    if (INTL_DOWO != NULL) {
-      settings.dayOfWeekOffset = get_int(INTL_DOWO);
-    }
+  Tuple *week_pattern = dict_find(received, MESSAGE_KEY_cal_week_pattern);
+  if (week_pattern != NULL) {
+    adv_settings.week_pattern = get_int(week_pattern);
+  }
 
-    Tuple *FMT_DATE = dict_find(received, MESSAGE_KEY_intl_fmt_date);
-    if (FMT_DATE != NULL) {
-      settings.date_format = get_int(FMT_DATE);
-    }
+  Tuple *appkey;
 
-    Tuple *style_week = dict_find(received, MESSAGE_KEY_style_week);
-    if (style_week != NULL) {
-      settings.show_week = get_int(style_week);
-      if ( settings.show_week ) {
-        layer_set_hidden(text_layer_get_layer(week_layer), false);
-      }  else {
-        layer_set_hidden(text_layer_get_layer(week_layer), true);
-      }
-    }
+  appkey = dict_find(received, MESSAGE_KEY_inv_slot_stat);
+  if (appkey != NULL) { adv_settings.invertStatBar = get_int(appkey); }
 
-    Tuple *FMT_WEEK = dict_find(received, MESSAGE_KEY_intl_fmt_week);
-    if (FMT_WEEK != NULL) {
-      settings.week_format = get_int(FMT_WEEK);
-    }
+  appkey = dict_find(received, MESSAGE_KEY_inv_slot_top);
+  if (appkey != NULL) { adv_settings.invertTopSlot = get_int(appkey); }
 
-    Tuple *style_day = dict_find(received, MESSAGE_KEY_style_day);
-    if (style_day != NULL) {
-      settings.show_day = get_int(style_day);
-      if ( settings.show_day ) {
-        layer_set_hidden(text_layer_get_layer(day_layer), false);
-      }  else {
-        layer_set_hidden(text_layer_get_layer(day_layer), true);
-      }
-    }
+  appkey = dict_find(received, MESSAGE_KEY_inv_slot_bot);
+  if (appkey != NULL) { adv_settings.invertBotSlot = get_int(appkey); }
 
-    Tuple *style_am_pm = dict_find(received, MESSAGE_KEY_style_am_pm);
-    if (style_am_pm != NULL) {
-      settings.show_am_pm = get_int(style_am_pm);
-      if ( settings.show_am_pm ) {
-        layer_set_hidden(text_layer_get_layer(ampm_layer), false);
-      }  else {
-        layer_set_hidden(text_layer_get_layer(ampm_layer), true);
-      }
-    }
+  appkey = dict_find(received, MESSAGE_KEY_show_stat_bar);
+  if (appkey != NULL) { adv_settings.showStatus = get_int(appkey); }
 
-    if (need_second_tick_handler() != seconds_shown) {
-      switch_tick_handler();
-    }
+  appkey = dict_find(received, MESSAGE_KEY_show_stat_batt);
+  if (appkey != NULL) { adv_settings.showStatusBat = get_int(appkey); }
 
-    Tuple *VIBE_PAT_D = dict_find(received, MESSAGE_KEY_vibe_pat_disconnect);
-    if (VIBE_PAT_D != NULL) {
-      settings.vibe_pat_disconnect = get_int(VIBE_PAT_D);
-    }
-    Tuple *VIBE_PAT_C = dict_find(received, MESSAGE_KEY_vibe_pat_connect);
-    if (VIBE_PAT_C != NULL) {
-      settings.vibe_pat_connect = get_int(VIBE_PAT_C);
-    }
+  appkey = dict_find(received, MESSAGE_KEY_show_date);
+  if (appkey != NULL) { adv_settings.showDate = get_int(appkey); }
 
-    Tuple *track_battery = dict_find(received, MESSAGE_KEY_track_battery);
-    if (track_battery != NULL) {
-      settings.track_battery = get_int(track_battery);
-      toggle_phone_battery_display(); 
-    }
+  appkey = dict_find(received, MESSAGE_KEY_dnd_start);
+  if (appkey != NULL) { adv_settings.DND_start = get_int(appkey); }
 
-    Tuple *week_pattern = dict_find(received, MESSAGE_KEY_cal_week_pattern);
-    if (week_pattern != NULL) {
-      adv_settings.week_pattern = get_int(week_pattern);
-    }
+  appkey = dict_find(received, MESSAGE_KEY_dnd_stop);
+  if (appkey != NULL) { adv_settings.DND_stop = get_int(appkey); }
 
-    Tuple *appkey;
+  appkey = dict_find(received, MESSAGE_KEY_dnd_noaccel);
+  if (appkey != NULL) { adv_settings.DND_accel_off = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_inv_slot_stat);
-    if (appkey != NULL) { adv_settings.invertStatBar = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_vibe_start);
+  if (appkey != NULL) { adv_settings.vibe_hour_start = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_inv_slot_top);
-    if (appkey != NULL) { adv_settings.invertTopSlot = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_vibe_stop);
+  if (appkey != NULL) { adv_settings.vibe_hour_stop = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_inv_slot_bot);
-    if (appkey != NULL) { adv_settings.invertBotSlot = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_vibe_days);
+  if (appkey != NULL) { adv_settings.vibe_hour_days = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_show_stat_bar);
-    if (appkey != NULL) { adv_settings.showStatus = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_idle_reminder);
+  if (appkey != NULL) { adv_settings.idle_reminder = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_show_stat_batt);
-    if (appkey != NULL) { adv_settings.showStatusBat = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_idle_vibe_patt);
+  if (appkey != NULL) { adv_settings.idle_pattern = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_show_date);
-    if (appkey != NULL) { adv_settings.showDate = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_idle_start);
+  if (appkey != NULL) { adv_settings.idle_start = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_dnd_start);
-    if (appkey != NULL) { adv_settings.DND_start = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_idle_stop);
+  if (appkey != NULL) { adv_settings.idle_stop = get_int(appkey); }
 
-    appkey = dict_find(received, MESSAGE_KEY_dnd_stop);
-    if (appkey != NULL) { adv_settings.DND_stop = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_weather_fmt);
+  if (appkey != NULL) {
+    adv_settings.weather_format = get_int(appkey);
+    schedule_weather_request(1000);
+  }
 
-    appkey = dict_find(received, MESSAGE_KEY_dnd_noaccel);
-    if (appkey != NULL) { adv_settings.DND_accel_off = get_int(appkey); }
+  appkey = dict_find(received, MESSAGE_KEY_weather_update);
+  if (appkey != NULL) {
+    int32_t requested_weather_update = get_int(appkey);
+    if (valid_weather_interval(requested_weather_update)) {
+      uint8_t old_weather_update = adv_settings.weather_update;
+      adv_settings.weather_update = (uint8_t)requested_weather_update;
 
-    appkey = dict_find(received, MESSAGE_KEY_vibe_start);
-    if (appkey != NULL) { adv_settings.vibe_hour_start = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_vibe_stop);
-    if (appkey != NULL) { adv_settings.vibe_hour_stop = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_vibe_days);
-    if (appkey != NULL) { adv_settings.vibe_hour_days = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_idle_reminder);
-    if (appkey != NULL) { adv_settings.idle_reminder = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_idle_vibe_patt);
-    if (appkey != NULL) { adv_settings.idle_pattern = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_idle_start);
-    if (appkey != NULL) { adv_settings.idle_start = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_idle_stop);
-    if (appkey != NULL) { adv_settings.idle_stop = get_int(appkey); }
-
-    appkey = dict_find(received, MESSAGE_KEY_weather_fmt);
-    if (appkey != NULL) {
-      adv_settings.weather_format = get_int(appkey);
-      schedule_weather_request(1000);
-    }
-
-    appkey = dict_find(received, MESSAGE_KEY_weather_update);
-    if (appkey != NULL) {
-      int32_t requested_weather_update = get_int(appkey);
-      if (valid_weather_interval(requested_weather_update)) {
-        uint8_t old_weather_update = adv_settings.weather_update;
-        adv_settings.weather_update = (uint8_t)requested_weather_update;
-
-        if (adv_settings.weather_update == 0) {
-          if (weather_request != NULL) {
-            app_timer_cancel(weather_request);
-            weather_request = NULL;
-          }
-        } else if (adv_settings.weather_update != old_weather_update) {
-          schedule_weather_request(1000);
+      if (!weather_needed()) {
+        if (weather_request != NULL) {
+          app_timer_cancel(weather_request);
+          weather_request = NULL;
         }
+      } else if (adv_settings.weather_update != old_weather_update) {
+        schedule_weather_request(1000);
       }
     }
-    statusbar_visible();
-    toggle_weather();
-    toggle_statusbar();
+  }
 
-    Tuple *translation;
+#if defined(PBL_PLATFORM_EMERY)
+  if (complication_mode == MODE_ROTATE &&
+      adv_settings.weather_update == 0 &&
+      active_display_metric == MODE_WEATHER) {
+    active_display_metric = MODE_STEPS;
+    update_health_cache();
+    layer_mark_dirty(weather_layer);
+  }
+#endif
 
-    Tuple *chosen_language = dict_find(received, MESSAGE_KEY_language);
-    if (chosen_language != NULL) {
-      if (strcmp(chosen_language->value->cstring, "RU") == 0) {
-        copy_cstring(lang_gen.language, sizeof(lang_gen.language), "EN");
-      } else {
-        copy_cstring(lang_gen.language, sizeof(lang_gen.language), chosen_language->value->cstring);
-      }
-      set_language_fonts();
+  statusbar_visible();
+  toggle_weather();
+  toggle_statusbar();
+
+  Tuple *translation;
+
+  Tuple *chosen_language = dict_find(received, MESSAGE_KEY_language);
+  if (chosen_language != NULL) {
+    if (strcmp(chosen_language->value->cstring, "RU") == 0) {
+      copy_cstring(lang_gen.language, sizeof(lang_gen.language), "EN");
+    } else {
+      copy_cstring(lang_gen.language, sizeof(lang_gen.language), chosen_language->value->cstring);
     }
+    set_language_fonts();
+  }
 
-    const uint32_t key_abbr_days[7] = { MESSAGE_KEY_trans_abbr_sunday, MESSAGE_KEY_trans_abbr_monday, MESSAGE_KEY_trans_abbr_tuesday, MESSAGE_KEY_trans_abbr_wedsday, MESSAGE_KEY_trans_abbr_thursday, MESSAGE_KEY_trans_abbr_friday, MESSAGE_KEY_trans_abbr_saturday };
-    for (int i = 0; i < 7; i++ ) {
-      translation = dict_find(received, key_abbr_days[i]);
-      if (translation != NULL) {
-        copy_cstring(lang_gen.abbrDaysOfWeek[i], sizeof(lang_gen.abbrDaysOfWeek[i]), translation->value->cstring);
-      }
+  const uint32_t key_abbr_days[7] = { MESSAGE_KEY_trans_abbr_sunday, MESSAGE_KEY_trans_abbr_monday, MESSAGE_KEY_trans_abbr_tuesday, MESSAGE_KEY_trans_abbr_wedsday, MESSAGE_KEY_trans_abbr_thursday, MESSAGE_KEY_trans_abbr_friday, MESSAGE_KEY_trans_abbr_saturday };
+  for (int i = 0; i < 7; i++ ) {
+    translation = dict_find(received, key_abbr_days[i]);
+    if (translation != NULL) {
+      copy_cstring(lang_gen.abbrDaysOfWeek[i], sizeof(lang_gen.abbrDaysOfWeek[i]), translation->value->cstring);
     }
+  }
 
-    const uint32_t key_days[7] = { MESSAGE_KEY_trans_sunday, MESSAGE_KEY_trans_monday, MESSAGE_KEY_trans_tuesday, MESSAGE_KEY_trans_wedsday, MESSAGE_KEY_trans_thursday, MESSAGE_KEY_trans_friday, MESSAGE_KEY_trans_saturday };
-    for (int i = 0; i < 7; i++ ) {
-      translation = dict_find(received, key_days[i]);
-      if (translation != NULL) {
-        copy_cstring(lang_days.DaysOfWeek[i], sizeof(lang_days.DaysOfWeek[i]), translation->value->cstring);
-      }
+  const uint32_t key_days[7] = { MESSAGE_KEY_trans_sunday, MESSAGE_KEY_trans_monday, MESSAGE_KEY_trans_tuesday, MESSAGE_KEY_trans_wedsday, MESSAGE_KEY_trans_thursday, MESSAGE_KEY_trans_friday, MESSAGE_KEY_trans_saturday };
+  for (int i = 0; i < 7; i++ ) {
+    translation = dict_find(received, key_days[i]);
+    if (translation != NULL) {
+      copy_cstring(lang_days.DaysOfWeek[i], sizeof(lang_days.DaysOfWeek[i]), translation->value->cstring);
     }
+  }
 
-    const uint32_t key_months[12] = { MESSAGE_KEY_trans_january, MESSAGE_KEY_trans_february, MESSAGE_KEY_trans_march, MESSAGE_KEY_trans_april, MESSAGE_KEY_trans_may, MESSAGE_KEY_trans_june, MESSAGE_KEY_trans_july, MESSAGE_KEY_trans_august, MESSAGE_KEY_trans_september, MESSAGE_KEY_trans_october, MESSAGE_KEY_trans_november, MESSAGE_KEY_trans_december };
-    for (int i = 0; i < 12; i++ ) {
-      translation = dict_find(received, key_months[i]);
-      if (translation != NULL) {
-        copy_cstring(lang_months.monthsNames[i], sizeof(lang_months.monthsNames[i]), translation->value->cstring);
-      }
+  const uint32_t key_months[12] = { MESSAGE_KEY_trans_january, MESSAGE_KEY_trans_february, MESSAGE_KEY_trans_march, MESSAGE_KEY_trans_april, MESSAGE_KEY_trans_may, MESSAGE_KEY_trans_june, MESSAGE_KEY_trans_july, MESSAGE_KEY_trans_august, MESSAGE_KEY_trans_september, MESSAGE_KEY_trans_october, MESSAGE_KEY_trans_november, MESSAGE_KEY_trans_december };
+  for (int i = 0; i < 12; i++ ) {
+    translation = dict_find(received, key_months[i]);
+    if (translation != NULL) {
+      copy_cstring(lang_months.monthsNames[i], sizeof(lang_months.monthsNames[i]), translation->value->cstring);
     }
+  }
 
-    const uint32_t key_statuses[2] = { MESSAGE_KEY_trans_connected, MESSAGE_KEY_trans_disconnected };
-    for (int i = 0; i < 2; i++ ) {
-      translation = dict_find(received, key_statuses[i]);
-      if (translation != NULL) {
-        copy_cstring(lang_gen.statuses[i], sizeof(lang_gen.statuses[i]), translation->value->cstring);
-      }
+  const uint32_t key_statuses[2] = { MESSAGE_KEY_trans_connected, MESSAGE_KEY_trans_disconnected };
+  for (int i = 0; i < 2; i++ ) {
+    translation = dict_find(received, key_statuses[i]);
+    if (translation != NULL) {
+      copy_cstring(lang_gen.statuses[i], sizeof(lang_gen.statuses[i]), translation->value->cstring);
     }
+  }
 
-    vibe_suppression = true;
-    update_connection();
-    handle_vibe_suppression();
+  vibe_suppression = true;
+  update_connection();
+  handle_vibe_suppression();
 
-    persist_write_data(PK_SETTINGS, &settings, sizeof(settings) );
-    persist_write_data(PK_LANG_GEN, &lang_gen, sizeof(lang_gen) );
-    persist_write_data(PK_LANG_MONTHS, &lang_months, sizeof(lang_months) );
-    persist_write_data(PK_LANG_DAYS, &lang_days, sizeof(lang_days) );
-    persist_write_data(PK_DEBUGGING, &debug, sizeof(debug) );
-    persist_write_data(PK_ADV_SETTINGS, &adv_settings, sizeof(adv_settings) );
+  persist_write_data(PK_SETTINGS, &settings, sizeof(settings) );
+  persist_write_data(PK_LANG_GEN, &lang_gen, sizeof(lang_gen) );
+  persist_write_data(PK_LANG_MONTHS, &lang_months, sizeof(lang_months) );
+  persist_write_data(PK_LANG_DAYS, &lang_days, sizeof(lang_days) );
+  persist_write_data(PK_DEBUGGING, &debug, sizeof(debug) );
+  persist_write_data(PK_ADV_SETTINGS, &adv_settings, sizeof(adv_settings) );
 
-    update_datetime_layers();
-    layer_mark_dirty(calendar_layer);
+  update_datetime_layers();
+  layer_mark_dirty(calendar_layer);
 }
 
 void my_in_rcv_handler(DictionaryIterator *received, void *context) {
-  
   Tuple *phone_batt = dict_find(received, MESSAGE_KEY_PhoneBattery);
   if (phone_batt) {
     int pb_val = (int)get_int(phone_batt);
-    persist_write_int(PK_PHONE_BATT, pb_val); 
-    static char pb_text[10];
-    snprintf(pb_text, sizeof(pb_text), "P: %d%%", pb_val);
-    text_layer_set_text(text_phone_battery_layer, pb_text);
+    if (pb_val >= 0 && pb_val <= 100 && pb_val != cached_phone_battery) {
+      cached_phone_battery = (int8_t)pb_val;
+      static char pb_text[10];
+      snprintf(pb_text, sizeof(pb_text), "P: %d%%", pb_val);
+      text_layer_set_text(text_phone_battery_layer, pb_text);
+    }
+    if (dict_find(received, MESSAGE_KEY_message_type) == NULL) {
+      return;
+    }
   }
-  
+
   Tuple *message_type = dict_find(received, MESSAGE_KEY_message_type);
   if (message_type != NULL) {
     switch ( get_int(message_type) ) {
@@ -1717,12 +1805,12 @@ void my_in_rcv_handler(DictionaryIterator *received, void *context) {
     case MSG_VAL_REQUEST_WEATHER:
       in_weather_handler(received, context);
       return;
-    case 99: 
+    case 99:
       in_configuration_handler(received, context);
       return;
     }
-  } 
-  
+  }
+
   in_configuration_handler(received, context);
 }
 
@@ -1752,11 +1840,11 @@ static void init(void) {
 
   if (persist_exists(PK_SETTINGS)) {
     persist_read_data(PK_SETTINGS, &settings, sizeof(settings) );
-    if (settings.version == 11) { 
+    if (settings.version == 11) {
       if (settings.date_format > 234) { settings.date_format = settings.date_format + 1; }
       settings.version = 12;
     }
-    if (settings.version == 12) { 
+    if (settings.version == 12) {
       uint8_t rescued_track_battery = (uint8_t)settings.strftime_format[4];
       copy_cstring(settings.strftime_format, sizeof(settings.strftime_format), "%Y-%m-%d");
       settings.track_battery = rescued_track_battery;
@@ -1810,30 +1898,35 @@ static void init(void) {
       weather.condition[1] = '\0';
     }
   }
-  
+
 #if defined(PBL_PLATFORM_EMERY)
   complication_mode = MODE_WEATHER;
   if (persist_exists(PK_COMPLICATION_MODE)) {
-    complication_mode = (uint8_t)persist_read_int(PK_COMPLICATION_MODE);
+    int32_t saved_mode = persist_read_int(PK_COMPLICATION_MODE);
+    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_NONE) {
+      complication_mode = (uint8_t)saved_mode;
+    }
   }
-  
+
   if (complication_mode == MODE_ROTATE) {
-    active_display_metric = MODE_WEATHER;
+    active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
   } else {
     active_display_metric = complication_mode;
   }
-  
+
   if (persist_exists(PK_CACHED_BPM)) {
     cached_bpm = persist_read_int(PK_CACHED_BPM);
   }
-  
-  update_health_cache(); 
+
+  if (active_display_metric != MODE_WEATHER && active_display_metric != MODE_NONE) {
+    update_health_cache();
+  }
 #endif
 
   if (DEBUGLOG == 1) { debug.general = true; }
   if (TRANSLOG == 1) { debug.language = true; }
 
-  if (adv_settings.weather_update) {
+  if (weather_needed()) {
     schedule_weather_request(1250);
   }
 
@@ -1842,14 +1935,14 @@ static void init(void) {
     .load = window_load,
     .unload = window_unload
   });
-  
+
   window_stack_push(window, false);
 
   switch_tick_handler();
   bluetooth_connection_service_subscribe(&handle_bluetooth);
-  handle_bluetooth(bluetooth_connection_service_peek()); 
+  handle_bluetooth(bluetooth_connection_service_peek());
   battery_state_service_subscribe(&handle_battery);
-  handle_battery(battery_state_service_peek()); 
+  handle_battery(battery_state_service_peek());
 }
 
 int main(void) {

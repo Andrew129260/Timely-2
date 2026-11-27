@@ -15,6 +15,7 @@
         ],
         "displayName": "Timely 2",
         "enableMultiJS": true,
+        "manifestVersion": 2,
         "messageKeys": [
             "message_type",
             "send_batt_percent",
@@ -70,18 +71,7 @@
             "trans_october",
             "trans_november",
             "trans_december",
-            "debugging_on",
             "debuglang_on",
-            "style_inv",
-            "style_day_inv",
-            "style_grid",
-            "vibe_hour",
-            "intl_dowo",
-            "intl_fmt_date",
-            "style_week",
-            "intl_fmt_week",
-            "style_day",
-            "style_am_pm",
             "vibe_pat_disconnect",
             "vibe_pat_connect",
             "track_battery",
@@ -110,6 +100,18 @@
         "resources": {
             "media": [
                 {
+                    "file": "images/timely_app_lg.png",
+                    "name": "IMAGE_APP_LARGE",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
+                    "file": "images/timely_app_sm.png",
+                    "name": "IMAGE_APP_SMALL",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
                     "file": "fonts/Climacons.ttf",
                     "name": "FONT_CLIMACONS_32",
                     "targetPlatforms": null,
@@ -120,6 +122,12 @@
                     "name": "FONT_FUTURA_CONDENSED_65",
                     "targetPlatforms": null,
                     "type": "font"
+                },
+                {
+                    "file": "images/airplane.png",
+                    "name": "IMAGE_ICON_PLANE",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
                 },
                 {
                     "file": "images/bluetooth_20_20.png",
@@ -134,8 +142,8 @@
                     "type": "bitmap"
                 },
                 {
-                    "file": "images/hourvibe_20_20.png",
-                    "name": "IMAGE_HOURVIBE_ICON",
+                    "file": "images/bluetooth_unlinked20_20.png",
+                    "name": "IMAGE_BT_UNLINK_ICON",
                     "targetPlatforms": null,
                     "type": "bitmap"
                 },
@@ -152,32 +160,14 @@
                     "type": "bitmap"
                 },
                 {
+                    "file": "images/hourvibe_20_20.png",
+                    "name": "IMAGE_HOURVIBE_ICON",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
                     "file": "images/menu_icon_timely_dark.png",
                     "name": "IMAGE_MENU_ICON_DARK",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/timely_app_sm.png",
-                    "name": "IMAGE_APP_SMALL",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/airplane.png",
-                    "name": "IMAGE_ICON_PLANE",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/timely_app_lg.png",
-                    "name": "IMAGE_APP_LARGE",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/bluetooth_unlinked20_20.png",
-                    "name": "IMAGE_BT_UNLINK_ICON",
                     "targetPlatforms": null,
                     "type": "bitmap"
                 },
@@ -198,10 +188,22 @@
             "emery",
             "flint"
         ],
+        "usesPermissions": [
+            {
+                "name": "Internet",
+                "parameters": {
+                    "domains": [
+                        "api.open-meteo.com"
+                    ]
+                }
+            },
+            "Location",
+            "Health"
+        ],
         "uuid": "d5a38a50-c240-4da9-aa64-bfb52b95f4c1",
         "watchapp": {
             "watchface": true
         }
     },
-    "version": "6.0.1"
+    "version": "6.5.5"
 }
