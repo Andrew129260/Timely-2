@@ -3,7 +3,7 @@
 
 #define DEBUGLOG 0
 #define TRANSLOG 0
-#define CONFIG_VERSION "6.5.5"
+#define CONFIG_VERSION "6.6"
 
 static Window *window;
 static Layer *battery_layer, *datetime_layer, *calendar_layer, *splash_layer, *weather_layer, *statusbar, *slot_status, *slot_top, *slot_bot;
