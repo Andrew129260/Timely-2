@@ -310,9 +310,11 @@ static bool update_health_cache(void) {
 #define AUTO_SLEEP_LOOKBACK_SEC (16 * 60 * 60)
 #define AUTO_SLEEP_SHOW_SEC (60 * 60)
 
-// End of the most recent finished sleep session, cached because scanning the
-// activity history is too costly to repeat on every movement update.
+// End of the most recent finished sleep session. Scanning the activity history
+// is too costly for every minute, so it is cached and only rescanned every 15
+// minutes, on settings changes and when the watch sees you wake up.
 static time_t auto_last_sleep_end = 0;
+static bool auto_was_asleep = false;
 
 static bool last_sleep_end_cb(HealthActivity activity, time_t time_start, time_t time_end, void *context) {
   *(time_t *)context = time_end;
@@ -344,7 +346,14 @@ static uint8_t auto_pick_metric(void) {
 
   HealthActivityMask activities = health_service_peek_current_activities();
   if (activities & (HealthActivitySleep | HealthActivityRestfulSleep)) {
+    auto_was_asleep = true;
     return MODE_SLEEP;
+  }
+  if (auto_was_asleep) {
+    // Just woke up: look for the finished session now rather than at the next
+    // 15-minute rescan.
+    auto_was_asleep = false;
+    scan_last_sleep_end();
   }
 
   if (auto_last_sleep_end > 0 && (now - auto_last_sleep_end) < AUTO_SLEEP_SHOW_SEC) {
@@ -357,9 +366,30 @@ static uint8_t auto_pick_metric(void) {
   return auto_fallback_metric();
 }
 
+// Health events wake the watchface every few seconds while you move, so Auto
+// decides what to show on the minute tick and subscribes only while it is
+// showing heart rate, to keep that number current during a workout.
+static bool health_subscribed = false;
+
+static void health_event_handler(HealthEventType event, void *context) {
+  if (event == HealthEventHeartRateUpdate && active_display_metric == MODE_HEART &&
+      update_health_cache()) {
+    layer_mark_dirty(weather_layer);
+  }
+}
+
+static void sync_health_events(void) {
+  bool want = (complication_mode == MODE_AUTO && active_display_metric == MODE_HEART);
+  if (want && !health_subscribed) {
+    health_subscribed = health_service_events_subscribe(health_event_handler, NULL);
+  } else if (!want && health_subscribed) {
+    health_service_events_unsubscribe();
+    health_subscribed = false;
+  }
+}
+
 // Re-evaluate MODE_AUTO. Returns true when the visible metric changed.
-// rescan_sleep re-reads the sleep history; only sleep / significant updates and
-// the minute tick ask for it, not the frequent movement updates.
+// rescan_sleep re-reads the sleep history (see auto_last_sleep_end).
 static bool refresh_auto_metric(bool rescan_sleep) {
   if (complication_mode != MODE_AUTO) {
     return false;
@@ -370,30 +400,8 @@ static bool refresh_auto_metric(bool rescan_sleep) {
   uint8_t metric = auto_pick_metric();
   bool changed = (metric != active_display_metric);
   active_display_metric = metric;
+  sync_health_events();
   return changed;
-}
-
-// Health events only matter to MODE_AUTO, so subscribe only while it is selected.
-static void health_event_handler(HealthEventType event, void *context) {
-  if (event != HealthEventSignificantUpdate && event != HealthEventMovementUpdate &&
-      event != HealthEventSleepUpdate) {
-    return;
-  }
-  bool changed = refresh_auto_metric(event != HealthEventMovementUpdate);
-  if (active_display_metric != MODE_WEATHER && update_health_cache()) {
-    changed = true;
-  }
-  if (changed) {
-    layer_mark_dirty(weather_layer);
-  }
-}
-
-static void sync_health_events(void) {
-  if (complication_mode == MODE_AUTO) {
-    health_service_events_subscribe(health_event_handler, NULL);
-  } else {
-    health_service_events_unsubscribe();
-  }
 }
 
 // Compact step count: 987, 4.2k, 10.5k, 105k (truncated, never rounded up).
@@ -1520,7 +1528,7 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
     complication_changed = true;
   }
 
-  if (refresh_auto_metric(true)) {
+  if (refresh_auto_metric(currentTime->tm_min % 15 == 0)) {
     complication_changed = true;
   }
 
