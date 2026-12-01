@@ -1,22 +1,44 @@
 var Clay = require('@rebble/clay');
 var clayConfig = require('./config.json');
+var customClay = require('./custom-clay');
 
-// Filter manually because this Clay version predates Emery's capability names.
+// Filter manually because this Clay version predates the newer platforms' capability names.
+// The complication needs the health service (everything but aplite); heart rate also
+// needs a heart-rate monitor (Pebble Time 2 and Pebble 2 HR, not the Pebble 2 SE or Duo);
+// touch-to-cycle is Pebble Time 2 only.
 var watchInfo = null;
 try { watchInfo = Pebble.getActiveWatchInfo(); } catch (ignore) {}
 
-if (!watchInfo || watchInfo.platform !== 'emery') {
-  clayConfig.forEach(function (section) {
-    if (section.items) {
-      section.items = section.items.filter(function (item) {
-        return item.messageKey !== 'complication_mode' &&
-               item.messageKey !== 'tap_to_cycle';
-      });
-    }
-  });
-}
+var platform = watchInfo ? watchInfo.platform : null;
+var hasHealth = platform === 'basalt' || platform === 'diorite' ||
+                platform === 'flint' || platform === 'emery';
+var hasHrm = platform === 'emery' ||
+             (platform === 'diorite' && !/_se_/.test(String(watchInfo.model || '')));
 
-var clay = new Clay(clayConfig, null, {autoHandleEvents: false});
+clayConfig.forEach(function (section) {
+  if (!section.items) { return; }
+  section.items = section.items.filter(function (item) {
+    if (item.messageKey === 'complication_mode' ||
+        item.messageKey === 'auto_fallback') {
+      return hasHealth;
+    }
+    if (item.messageKey === 'tap_to_cycle') {
+      return platform === 'emery';
+    }
+    return true;
+  });
+  if (!hasHrm) {
+    section.items.forEach(function (item) {
+      if (item.messageKey === 'complication_mode' && item.options) {
+        item.options = item.options.filter(function (option) {
+          return option.value !== '2';
+        });
+      }
+    });
+  }
+});
+
+var clay = new Clay(clayConfig, customClay, {autoHandleEvents: false});
 
 var translations = {
     EN: { trans_connected: 'Linked', trans_disconnected: 'No Link', trans_abbr_sunday: 'Su', trans_abbr_monday: 'Mo', trans_abbr_tuesday: 'Tu', trans_abbr_wedsday: 'We', trans_abbr_thursday: 'Th', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Sa', trans_january: 'January', trans_february: 'February', trans_march: 'March', trans_april: 'April', trans_may: 'May', trans_june: 'June', trans_july: 'July', trans_august: 'August', trans_september: 'September', trans_october: 'October', trans_november: 'November', trans_december: 'December', trans_sunday: 'Sunday', trans_monday: 'Monday', trans_tuesday: 'Tuesday', trans_wedsday: 'Wednesday', trans_thursday: 'Thursday', trans_friday: 'Friday', trans_saturday: 'Saturday' },
@@ -1610,7 +1632,7 @@ Pebble.addEventListener(
           payload.complication_mode >=
             0 &&
           payload.complication_mode <=
-            4 &&
+            6 &&
           Math.floor(
             payload.complication_mode
           ) ===

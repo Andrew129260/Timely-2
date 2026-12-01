@@ -115,7 +115,19 @@
           { "label": "Steps Only", "value": "0" },
           { "label": "Heart Rate Only", "value": "2" },
           { "label": "Sleep Only", "value": "3" },
-          { "label": "Rotate Hourly", "value": "4" }
+          { "label": "Rotate Hourly", "value": "4" },
+          { "label": "Auto (sleep / activity / fallback)", "value": "6" }
+        ]
+      },
+      {
+        "type": "select",
+        "messageKey": "auto_fallback",
+        "label": "Auto Fallback",
+        "description": "Auto shows sleep for an hour after waking and heart rate (steps on watches without a heart rate sensor) while walking, running or working out. Otherwise it shows this. Steps only while weather updates are Off.",
+        "defaultValue": "1",
+        "options": [
+          { "label": "Weather", "value": "1" },
+          { "label": "Steps", "value": "0" }
         ]
       },
       {
