@@ -28,7 +28,7 @@
       {
         "type": "select",
         "messageKey": "style_inv",
-        "label": "Theme",
+        "label": "Dark / Light Mode",
         "defaultValue": "1",
         "options": [
           { "label": "Dark", "value": "0" },
@@ -87,6 +87,66 @@
   },
   {
     "type": "section",
+    "capabilities": ["COLOR"],
+    "items": [
+      {
+        "type": "heading",
+        "defaultValue": "Colors"
+      },
+      {
+        "type": "select",
+        "messageKey": "color_preset",
+        "label": "Preset",
+        "defaultValue": "0",
+        "options": [
+          { "label": "Classic", "value": "0" },
+          { "label": "Minimal", "value": "1" },
+          { "label": "Ocean", "value": "2" },
+          { "label": "Forest", "value": "3" },
+          { "label": "Amber", "value": "4" },
+          { "label": "Neon", "value": "5" }
+        ]
+      },
+      {
+        "type": "color",
+        "messageKey": "color_time",
+        "label": "Time",
+        "defaultValue": "000000"
+      },
+      {
+        "type": "color",
+        "messageKey": "color_date",
+        "label": "Date",
+        "defaultValue": "000000"
+      },
+      {
+        "type": "color",
+        "messageKey": "color_today",
+        "label": "Today",
+        "defaultValue": "000000"
+      },
+      {
+        "type": "color",
+        "messageKey": "color_accent",
+        "label": "Past days accent",
+        "defaultValue": "000000"
+      },
+      {
+        "type": "toggle",
+        "messageKey": "colored_icons",
+        "label": "Colored icons",
+        "defaultValue": false
+      },
+      {
+        "type": "toggle",
+        "messageKey": "status_colors",
+        "label": "Status colors",
+        "defaultValue": false
+      }
+    ]
+  },
+  {
+    "type": "section",
     "items": [
       {
         "type": "heading",
@@ -115,7 +175,19 @@
           { "label": "Steps Only", "value": "0" },
           { "label": "Heart Rate Only", "value": "2" },
           { "label": "Sleep Only", "value": "3" },
-          { "label": "Rotate Hourly", "value": "4" }
+          { "label": "Rotate Hourly", "value": "4" },
+          { "label": "Auto (sleep / activity / fallback)", "value": "6" }
+        ]
+      },
+      {
+        "type": "select",
+        "messageKey": "auto_fallback",
+        "label": "Auto Fallback",
+        "description": "Auto shows sleep for an hour after waking and heart rate (steps on watches without a heart rate sensor) while walking, running or working out. Otherwise it shows this. Steps only while weather updates are Off.",
+        "defaultValue": "1",
+        "options": [
+          { "label": "Weather", "value": "1" },
+          { "label": "Steps", "value": "0" }
         ]
       },
       {

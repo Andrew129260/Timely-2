@@ -27,6 +27,23 @@ static bool bluetooth_state_seen = false;
 static bool vibe_suppression = true;
 static bool tap_to_cycle = false;
 
+// Colors currently in use. Resolved from settings.inverted and color_cfg by
+// theme_resolve(); every drawing routine reads from here.
+typedef struct Theme {
+  GColor bg;        // window and cell background
+  GColor fg;        // primary text, outlines
+  GColor time;      // big clock digits
+  GColor secondary; // date line, weekday header
+  GColor muted;     // days before today
+  GColor grid;      // calendar grid lines
+  GColor today;     // today's box and today's weekday header
+  GColor today_text;
+  GColor steps;     // footprints icon
+  GColor sleep;     // moon icon
+  bool light;       // light background (Light mode)
+} Theme;
+static Theme theme;
+
 #define TIMEZONE_UNINITIALIZED 80
 static int8_t timezone_offset = TIMEZONE_UNINITIALIZED;
 struct tm *currentTime;
@@ -58,21 +75,32 @@ static int s_batt_width = 44;
 #define PK_WEATHER_COND 11
 #define PK_TAP_TO_CYCLE 12
 #define PK_WEATHER_TIMESTAMP 13
+#define PK_AUTO_FALLBACK 14
+#define PK_COLORS 15
+
+// The health complication (steps, sleep, heart rate, Rotate, Auto) needs the
+// health service. Heart rate also needs a heart-rate monitor, which only some
+// of those watches have (see hrm_present()).
+#if defined(PBL_HEALTH)
+#define HAS_COMPLICATION 1
+#endif
 
 #define MSG_VAL_TIMEZONE_OFFSET 103
 #define MSG_VAL_SEND_WATCH_VERSION 104
 #define MSG_VAL_REQUEST_WEATHER 106
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
 enum ComplicationMode {
   MODE_STEPS = 0,
   MODE_WEATHER = 1,
   MODE_HEART = 2,
   MODE_SLEEP = 3,
   MODE_ROTATE = 4,
-  MODE_NONE = 5
+  MODE_NONE = 5,
+  MODE_AUTO = 6
 };
 static uint8_t complication_mode = MODE_WEATHER;
+static uint8_t auto_fallback = MODE_WEATHER;   // MODE_WEATHER or MODE_STEPS, used by MODE_AUTO
 static uint8_t active_display_metric = MODE_WEATHER;
 static int cached_steps = 0;
 static int cached_bpm = 0;
@@ -95,6 +123,21 @@ static uint8_t active_display_metric = MODE_WEATHER;
 #define STAT_BT_ICON_TOP 2
 #define STAT_CHRG_ICON_LEFT 76
 #define STAT_CHRG_ICON_TOP 2
+#if defined(PBL_PLATFORM_EMERY)
+// Emery has a larger weather glyph font; the temperature sits lower to clear it.
+#define CLIMACONS_RESOURCE RESOURCE_ID_FONT_CLIMACONS_50
+#define WEATHER_ICON_NUDGE -3
+#define WEATHER_ICON_GROW 4
+#define WEATHER_TEMP_NUDGE 6
+#define MOON_NUDGE 0
+#else
+#define CLIMACONS_RESOURCE RESOURCE_ID_FONT_CLIMACONS_32
+#define WEATHER_ICON_NUDGE 0
+#define WEATHER_ICON_GROW 0
+#define WEATHER_TEMP_NUDGE 0
+#define MOON_NUDGE -5
+#endif
+#define STAT_ICON_SIZE 20
 #define REL_CLOCK_DATE_LEFT 2
 #define REL_CLOCK_DATE_TOP 0
 #define REL_CLOCK_DATE_HEIGHT 30
@@ -104,6 +147,8 @@ static uint8_t active_display_metric = MODE_WEATHER;
 #define REL_CLOCK_SUBTEXT_TOP 56
 #define SY(n) ((n) * device_height / 168)
 #define SX(n) ((n) * device_width / 144)
+// The hand-drawn complication icons are sized for Emery; shrink them for the 144 px watches.
+#define ICON(n) (device_width > 144 ? (n) : ((n) * 9 + 5) / 10)
 
 weather_data weather = { .current = 999, .condition = {'h'}, .requests = 0, .failures = 0 };
 static time_t weather_timestamp = 0;
@@ -114,6 +159,8 @@ persist_days_lang lang_days = { .DaysOfWeek = { "Sunday", "Monday", "Tuesday", "
 persist_general_lang lang_gen = { .statuses = { "Linked", "NOLINK" }, .abbrTime = { "AM", "PM" }, .abbrDaysOfWeek = { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" }, .abbrMonthsNames = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }, .language = "EN" };
 persist_debug debug = { .general = false, .language = false, .reserved_1 = false, .reserved_2 = false, .reserved_3 = false, .reserved_4 = false };
 persist_adv_settings adv_settings = { .week_pattern = 0, .invertStatBar = 0, .invertTopSlot = 0, .invertBotSlot = 0, .showStatus = 1, .showStatusBat = 100, .showDate = 1, .DND_start = 0, .DND_stop = 0, .DND_accel_off = 0, .vibe_hour_start = 0, .vibe_hour_stop = 0, .vibe_hour_days = 0, .idle_reminder = 0, .idle_pattern = 0, .idle_message = { "Let's Move!" }, .idle_start = 0, .idle_stop = 0, .clock2_tz = 0, .clock2_desc = { "Second Clock" }, .weather_format = 0, .weather_update = 30, .weather_lat = "", .weather_lon = "", .clock_font = 1, .token_type = { 0, 0 }, .token_code = { "", "" }, .slots = { 0, 1, 2, 3, 0, 1, 0, 1, 0, 1 } };
+
+persist_colors color_cfg = { .time_color = GColorWhiteARGB8, .date_color = GColorWhiteARGB8, .today_color = GColorWhiteARGB8, .accent_color = GColorWhiteARGB8, .colored_icons = 0, .status_colors = 0 };
 
 static void copy_cstring(char *dest, size_t dest_size, const char *src) {
   if (!dest || dest_size == 0) return;
@@ -164,7 +211,7 @@ static bool timezone_displayed(void) {
 }
 
 static bool complication_visible(void) {
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   if (complication_mode == MODE_NONE) {
     return false;
   }
@@ -178,18 +225,26 @@ static bool weather_needed(void) {
   if (!adv_settings.weather_update) {
     return false;
   }
-#if defined(PBL_PLATFORM_EMERY)
-  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE;
+#if defined(HAS_COMPLICATION)
+  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE ||
+         (complication_mode == MODE_AUTO && auto_fallback == MODE_WEATHER);
 #else
   return true;
 #endif
 }
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
+static bool hrm_present(void);
+#endif
+
+#if defined(HAS_COMPLICATION)
 static uint8_t next_rotated_metric(uint8_t current) {
   uint8_t next = (current + 1) % 4;
   if (next == MODE_WEATHER && adv_settings.weather_update == 0) {
     next = (next + 1) % 4;
+  }
+  if (next == MODE_HEART && !hrm_present()) {
+    next = MODE_SLEEP;
   }
   return next;
 }
@@ -228,22 +283,156 @@ struct tm *get_time() {
   return localtime(&tt);
 }
 
+#if defined(PBL_COLOR)
+// Pure black and pure white both mean "use the text color".
+static GColor resolve_color(uint8_t argb, GColor fg) {
+  GColor c = (GColor) { .argb = argb };
+  return (gcolor_equal(c, GColorBlack) || gcolor_equal(c, GColorWhite)) ? fg : c;
+}
+
+// True when every color is text-colored and nothing is switched on: the original
+// untinted look, which leaves the bitmap icons exactly as shipped.
+static bool plain_look(void) {
+  return !color_cfg.colored_icons && !color_cfg.status_colors &&
+    gcolor_equal(resolve_color(color_cfg.time_color, GColorClear), GColorClear) &&
+    gcolor_equal(resolve_color(color_cfg.date_color, GColorClear), GColorClear) &&
+    gcolor_equal(resolve_color(color_cfg.today_color, GColorClear), GColorClear) &&
+    gcolor_equal(resolve_color(color_cfg.accent_color, GColorClear), GColorClear);
+}
+#endif
+
+static void theme_resolve(void) {
+  bool light = settings.inverted;
+  GColor bg = light ? GColorWhite : GColorBlack;
+  GColor fg = light ? GColorBlack : GColorWhite;
+  theme = (Theme) { .bg = bg, .fg = fg, .time = fg, .secondary = fg, .muted = fg, .grid = fg, .today = fg, .today_text = bg,
+                    .steps = fg, .sleep = fg, .light = light };
+
+#if defined(PBL_COLOR)
+  theme.time = resolve_color(color_cfg.time_color, fg);
+  theme.secondary = resolve_color(color_cfg.date_color, fg);
+  theme.today = resolve_color(color_cfg.today_color, fg);
+  theme.muted = theme.grid = resolve_color(color_cfg.accent_color, fg);
+  if (color_cfg.colored_icons) {
+    theme.steps = light ? GColorIslamicGreen : GColorScreaminGreen;
+    theme.sleep = light ? GColorIndigo : GColorBabyBlueEyes;
+  }
+  if (!gcolor_equal(theme.today, theme.fg)) {
+    theme.today_text = gcolor_legible_over(theme.today);
+  }
+#endif
+}
+
+static bool status_colors_on(void) {
+  return PBL_IF_COLOR_ELSE(color_cfg.status_colors != 0, false);
+}
+
+// Semantic icon colors for the complication, weather and the Bluetooth icon.
+// Bright shades on black, deep shades on white.
+static bool semantic_colors_on(void) {
+  return PBL_IF_COLOR_ELSE(color_cfg.colored_icons != 0, false);
+}
+
+static GColor sun_color(void)   { return theme.light ? GColorOrange : GColorYellow; }
+#if defined(HAS_COMPLICATION)
+static GColor heart_color(void) { return theme.light ? GColorDarkCandyAppleRed : GColorRed; }
+#endif
+static GColor bt_on_color(void) { return theme.light ? GColorCobaltBlue : GColorPictonBlue; }
+
+// Color for a Climacons condition character (see CLIMACON in pkjs/index.js).
+static GColor weather_glyph_color(char c) {
+  bool l = theme.light;
+  switch (c) {
+    case 'I': case '"': case 'J': case 'K': return sun_color();                 // sun, partly cloudy day, sunrise/set
+    case '!': case '#': case '<': case '=': case '>': case '?': case '@': case 'A':
+    case 'B': case 'C': case 'D': case 'E': case 'h':                           // cloud, fog, haze, wind
+      return l ? GColorDarkGray : GColorLightGray;
+    case '$': case '%': case '&': case '\'': case '(': case ')': case '*': case '+':
+    case ',': case '-': case '.': case '/': case 'f':                           // rain, showers, drizzle
+      return l ? GColorCobaltBlue : GColorPictonBlue;
+    case '0': case '1': case '2': case '3': case '4': case '5':
+    case '6': case '7': case '8': case '9': case ':': case ';': case 'W':       // sleet, hail, snow
+      return l ? GColorBlueMoon : GColorCeleste;
+    case 'F': case 'G': case 'H': return GColorOrange;                          // thunder
+    case 'N': return l ? GColorWindsorTan : GColorPastelYellow;                 // moon
+    default: return theme.fg;
+  }
+}
+
+// Green above 40%, yellow 20-40%, red below 20%. Darker green/yellow on light backgrounds.
+static GColor battery_status_color(int pct) {
+  bool light_bg = gcolor_equal(gcolor_legible_over(theme.bg), GColorBlack);
+  if (pct > 40) { return light_bg ? GColorIslamicGreen : GColorGreen; }
+  if (pct >= 20) { return light_bg ? GColorChromeYellow : GColorYellow; }
+  return GColorRed;
+}
+
+static void update_phone_battery_color(void) {
+  bool colored = status_colors_on() && cached_phone_battery >= 0;
+  text_layer_set_text_color(text_phone_battery_layer, colored ? battery_status_color(cached_phone_battery) : theme.fg);
+}
+
+// Push the resolved theme to the window and the text layers.
+static void theme_apply(void) {
+  window_set_background_color(window, theme.bg);
+  text_layer_set_text_color(date_layer, theme.secondary);
+  text_layer_set_text_color(time_layer, theme.time);
+  text_layer_set_text_color(week_layer, theme.fg);
+  text_layer_set_text_color(day_layer, theme.fg);
+  text_layer_set_text_color(ampm_layer, theme.fg);
+  text_layer_set_text_color(text_connection_layer, theme.fg);
+  update_phone_battery_color();
+  layer_mark_dirty(window_get_root_layer(window));
+}
+
 void setColors(GContext* ctx) {
-  graphics_context_set_stroke_color(ctx, settings.inverted ? GColorBlack : GColorWhite);
-  graphics_context_set_fill_color(ctx, settings.inverted ? GColorWhite : GColorBlack);
-  graphics_context_set_text_color(ctx, settings.inverted ? GColorBlack : GColorWhite);
+  graphics_context_set_stroke_color(ctx, theme.fg);
+  graphics_context_set_fill_color(ctx, theme.bg);
+  graphics_context_set_text_color(ctx, theme.fg);
 }
 
 void setInvColors(GContext* ctx) {
-  graphics_context_set_stroke_color(ctx, settings.inverted ? GColorWhite : GColorBlack);
-  graphics_context_set_fill_color(ctx, settings.inverted ? GColorBlack : GColorWhite);
-  graphics_context_set_text_color(ctx, settings.inverted ? GColorWhite : GColorBlack);
+  graphics_context_set_stroke_color(ctx, theme.bg);
+  graphics_context_set_fill_color(ctx, theme.fg);
+  graphics_context_set_text_color(ctx, theme.bg);
 }
 
-// Refresh only the health metric currently visible on Emery.
+#if defined(HAS_COMPLICATION)
+// Heart rate needs a heart-rate monitor: Pebble Time 2 and Pebble 2 HR have one;
+// Pebble Time, Pebble 2 SE and Pebble 2 Duo do not. The SDK has no compile-time
+// flag for it and the health service reports heart rate as available even on
+// the Time emulator, so go by platform, then rule out the Pebble 2 SE (also a
+// diorite) by model and by the watch saying the metric is unsupported.
+static bool hrm_present(void) {
+#if defined(PBL_PLATFORM_EMERY)
+  return true;
+#elif defined(PBL_PLATFORM_DIORITE)
+  static int8_t present = -1;
+  if (present < 0) {
+    time_t now = time(NULL);
+    HealthServiceAccessibilityMask access =
+      health_service_metric_aggregate_averaged_accessible(
+        HealthMetricHeartRateBPM, now, now,
+        HealthAggregationAvg, HealthServiceTimeScopeOnce);
+    present = (watch_info_get_model() == WATCH_INFO_MODEL_PEBBLE_2_SE ||
+               (access & HealthServiceAccessibilityMaskNotSupported)) ? 0 : 1;
+  }
+  return present == 1;
+#else
+  return false;
+#endif
+}
+
+// A stored or received mode that needs a heart-rate monitor falls back to steps.
+static uint8_t usable_mode(uint8_t mode) {
+  return (mode == MODE_HEART && !hrm_present()) ? MODE_STEPS : mode;
+}
+#endif
+
+// Refresh only the health metric currently visible in the complication.
 // Returns true when the cached value changed and the complication needs redraw.
 static bool update_health_cache(void) {
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   time_t now = time(NULL);
   time_t start_today = time_start_of_today();
 
@@ -257,7 +446,7 @@ static bool update_health_cache(void) {
         return true;
       }
     }
-  } else if (active_display_metric == MODE_HEART) {
+  } else if (active_display_metric == MODE_HEART && hrm_present()) {
     HealthServiceAccessibilityMask access =
       health_service_metric_aggregate_averaged_accessible(
         HealthMetricHeartRateBPM, now, now,
@@ -287,11 +476,160 @@ static bool update_health_cache(void) {
   return false;
 }
 
+#if defined(HAS_COMPLICATION)
+// Auto mode: look back this far for a finished sleep session, and keep showing
+// the sleep summary for this long after waking.
+#define AUTO_SLEEP_LOOKBACK_SEC (16 * 60 * 60)
+#define AUTO_SLEEP_SHOW_SEC (60 * 60)
+
+// End of the most recent finished sleep session. Scanning the activity history
+// is too costly for every minute, so it is cached and only rescanned every 15
+// minutes, on settings changes and when the watch sees you wake up.
+static time_t auto_last_sleep_end = 0;
+static bool auto_was_asleep = false;
+
+static bool last_sleep_end_cb(HealthActivity activity, time_t time_start, time_t time_end, void *context) {
+  *(time_t *)context = time_end;
+  return false;   // iterating backwards, so the first session is the most recent
+}
+
+static void scan_last_sleep_end(void) {
+  time_t now = time(NULL);
+  auto_last_sleep_end = 0;
+  health_service_activities_iterate(HealthActivitySleep, now - AUTO_SLEEP_LOOKBACK_SEC, now,
+                                    HealthIterationDirectionPast, last_sleep_end_cb, &auto_last_sleep_end);
+}
+
+// Auto's fallback, as steps when weather updates are turned off.
+static uint8_t auto_fallback_metric(void) {
+  return (auto_fallback == MODE_WEATHER && adv_settings.weather_update == 0) ? MODE_STEPS : auto_fallback;
+}
+
+// Pick what MODE_AUTO shows right now: sleep summary while asleep and for an
+// hour after waking, heart rate (steps without a heart-rate monitor) while
+// walking/running/in a workout, otherwise the configured fallback. Falls back
+// too when health data is unavailable.
+static uint8_t auto_pick_metric(void) {
+  time_t now = time(NULL);
+  HealthServiceAccessibilityMask access =
+    health_service_metric_accessible(HealthMetricStepCount, time_start_of_today(), now);
+  if (!(access & HealthServiceAccessibilityMaskAvailable)) {
+    return auto_fallback_metric();
+  }
+
+  HealthActivityMask activities = health_service_peek_current_activities();
+  if (activities & (HealthActivitySleep | HealthActivityRestfulSleep)) {
+    auto_was_asleep = true;
+    return MODE_SLEEP;
+  }
+  if (auto_was_asleep) {
+    // Just woke up: look for the finished session now rather than at the next
+    // 15-minute rescan.
+    auto_was_asleep = false;
+    scan_last_sleep_end();
+  }
+
+  if (auto_last_sleep_end > 0 && (now - auto_last_sleep_end) < AUTO_SLEEP_SHOW_SEC) {
+    return MODE_SLEEP;
+  }
+
+  if (activities & (HealthActivityWalk | HealthActivityRun | HealthActivityOpenWorkout)) {
+    return hrm_present() ? MODE_HEART : MODE_STEPS;
+  }
+  return auto_fallback_metric();
+}
+
+// Health events wake the watchface every few seconds while you move, so Auto
+// decides what to show on the minute tick and subscribes only while it is
+// showing heart rate, to keep that number current during a workout.
+static bool health_subscribed = false;
+
+static void health_event_handler(HealthEventType event, void *context) {
+  if (event == HealthEventHeartRateUpdate && active_display_metric == MODE_HEART &&
+      update_health_cache()) {
+    layer_mark_dirty(weather_layer);
+  }
+}
+
+static void sync_health_events(void) {
+  bool want = (complication_mode == MODE_AUTO && active_display_metric == MODE_HEART);
+  if (want && !health_subscribed) {
+    health_subscribed = health_service_events_subscribe(health_event_handler, NULL);
+  } else if (!want && health_subscribed) {
+    health_service_events_unsubscribe();
+    health_subscribed = false;
+  }
+}
+
+// Re-evaluate MODE_AUTO. Returns true when the visible metric changed.
+// rescan_sleep re-reads the sleep history (see auto_last_sleep_end).
+static bool refresh_auto_metric(bool rescan_sleep) {
+  if (complication_mode != MODE_AUTO) {
+    return false;
+  }
+  if (rescan_sleep) {
+    scan_last_sleep_end();
+  }
+  uint8_t metric = auto_pick_metric();
+  bool changed = (metric != active_display_metric);
+  active_display_metric = metric;
+  sync_health_events();
+  return changed;
+}
+
+// Compact step count: 987, 4.2k, 10.5k, 105k (truncated, never rounded up).
+static void format_steps(char *buf, size_t len, int steps) {
+  if (steps < 1000) {
+    snprintf(buf, len, "%d", steps);
+  } else if (steps < 100000) {
+    snprintf(buf, len, "%d.%dk", steps / 1000, (steps % 1000) / 100);
+  } else {
+    snprintf(buf, len, "%dk", steps / 1000);
+  }
+}
+
+// Left edge of the clock digits, which shifts with 1- vs 2-digit hours.
+static int clock_left_edge(void) {
+  const char *time_str = text_layer_get_text(time_layer);
+  GRect tf = layer_get_frame(text_layer_get_layer(time_layer));
+#if defined(PBL_PLATFORM_EMERY)
+  GFont time_font = s_time_font ? s_time_font : fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD);
+#else
+  GFont time_font = fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD);
+#endif
+  int clock_left = device_width;
+  if (time_str) {
+    GSize ts = graphics_text_layout_get_content_size(time_str, time_font,
+        GRect(0, 0, 2 * device_width, tf.size.h), GTextOverflowModeWordWrap, GTextAlignmentLeft);
+    clock_left = tf.origin.x + tf.size.w - ts.w;
+  }
+  return clock_left;
+}
+
+// Width available to the metric text, which is centred on cx, before it would
+// run into the clock digits. The 144 px watches have little room left of the
+// clock, so there the text may also slide left of centre (see metric_center()).
+static int metric_max_width(int cx, int clock_left) {
+  if (device_width <= 144) {
+    return (clock_left - 2) < 2 * cx ? (clock_left - 2) : 2 * cx;
+  }
+  int right_room = clock_left - 2 - cx;
+  return 2 * (right_room < cx ? right_room : cx);
+}
+
+static int metric_center(int cx, int clock_left, int text_w) {
+  if (device_width <= 144 && cx + text_w / 2 > clock_left - 2) {
+    return clock_left - 2 - text_w / 2;
+  }
+  return cx;
+}
+#endif
+
 void weather_layer_update_callback(Layer *me, GContext* ctx) {
   (void)me;
   setColors(ctx);
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   if (active_display_metric == MODE_NONE) {
     return;
   }
@@ -306,10 +644,12 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
     }
     snprintf(cond_current, sizeof(cond_current), "%s", weather.condition);
 
-    graphics_draw_text(ctx, cond_current, climacons, GRect(2, SY(16), SY(34), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
-    graphics_draw_text(ctx, temp_current, fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24), GRect(2, SY(42), SY(36), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+    if (semantic_colors_on()) { graphics_context_set_text_color(ctx, weather_glyph_color(cond_current[0])); }
+    graphics_draw_text(ctx, cond_current, climacons, GRect(2, SY(16) + WEATHER_ICON_NUDGE, SY(34) + WEATHER_ICON_GROW, SY(34) + WEATHER_ICON_GROW), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+    graphics_context_set_text_color(ctx, theme.fg);
+    graphics_draw_text(ctx, temp_current, fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24), GRect(2, SY(42) + WEATHER_TEMP_NUDGE, SY(36), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   } else {
     static char metric_text[16] = "";
 
@@ -317,7 +657,11 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
     GFont metric_font = fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24);
 
     // Set the drawing color to automatically match your Light/Dark theme
-    GColor icon_color = settings.inverted ? GColorBlack : GColorWhite;
+    GColor icon_color = theme.fg;
+    if (semantic_colors_on()) {
+      if (active_display_metric == MODE_STEPS) { icon_color = theme.steps; }
+      else if (active_display_metric == MODE_HEART) { icon_color = heart_color(); }
+    }
     graphics_context_set_fill_color(ctx, icon_color);
     graphics_context_set_stroke_color(ctx, icon_color);
 
@@ -325,43 +669,69 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
     graphics_context_set_antialiased(ctx, true);
 
     // Establish the center coordinates for the icon drawing area
-    int cx = SY(25);
+    // Centre the metrics on the same column as the weather glyph and temperature
+    int cx = 2 + SY(18);
 
     if (active_display_metric == MODE_STEPS) {
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_steps);
-        int cy_steps = SY(28);
+        format_steps(metric_text, sizeof(metric_text), cached_steps);
+        int cy_steps = SY(30);
 
         // Draw Left Footprint
-        graphics_fill_rect(ctx, GRect(cx - 8, cy_steps, 6, 10), 3, GCornersAll);
+        graphics_fill_rect(ctx, GRect(cx - ICON(11), cy_steps, ICON(8), ICON(14)), ICON(4), GCornersAll);
         // Draw Right Footprint
-        graphics_fill_rect(ctx, GRect(cx + 2, cy_steps - 4, 6, 10), 3, GCornersAll);
+        graphics_fill_rect(ctx, GRect(cx + ICON(3), cy_steps - ICON(6), ICON(8), ICON(14)), ICON(4), GCornersAll);
     }
     else if (active_display_metric == MODE_HEART) {
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
-        int cy_heart = SY(26);
-        int r = 4;
+        if (cached_bpm > 0) {
+          snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
+        } else {
+          snprintf(metric_text, sizeof(metric_text), "--");
+        }
+        int r = ICON(6);          // lobe radius; the point keeps its length
+        int cy_heart = SY(31) - 1;   // row of the lobe centres; the heart spans cy-r .. cy+ICON(16)
+        int tri_h = ICON(16);
 
         // Draw Heart Lobes
-        graphics_fill_circle(ctx, GPoint(cx - r, cy_heart - r), r);
-        graphics_fill_circle(ctx, GPoint(cx + r, cy_heart - r), r);
+        graphics_fill_circle(ctx, GPoint(cx - r, cy_heart), r);
+        graphics_fill_circle(ctx, GPoint(cx + r, cy_heart), r);
 
-        // Fill the 1px center gap to make a perfect pixel heart
-        graphics_fill_rect(ctx, GRect(cx - r, cy_heart - r, r*2 + 1, r + 1), 0, GCornerNone);
-
-        // Draw the bottom triangle of the heart using stacked horizontal lines
-        for (int i = 0; i <= 8; i++) {
-            graphics_draw_line(ctx, GPoint(cx - 8 + i, cy_heart + 1 + i), GPoint(cx + 8 - i, cy_heart + 1 + i));
+        // Bottom triangle, starting at the lobes' outer edges (half-width 2r) so the sides don't pinch
+        for (int i = 0; i <= tri_h; i++) {
+            int half = 2 * r * (tri_h - i) / tri_h;
+            graphics_fill_rect(ctx, GRect(cx - half, cy_heart + i, 2 * half + 1, 1), 0, GCornerNone);
         }
     }
     else if (active_display_metric == MODE_SLEEP) {
-        snprintf(metric_text, sizeof(metric_text), "%dh %dm", cached_sleep_hours, cached_sleep_mins);
+        snprintf(metric_text, sizeof(metric_text), "%dh%02d", cached_sleep_hours, cached_sleep_mins);
 
         // Draw Moon using the weather font, pushed down to SY(20) to match
-        graphics_draw_text(ctx, "N", climacons, GRect(0, SY(20), SY(50), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+        if (semantic_colors_on()) { graphics_context_set_text_color(ctx, theme.sleep); }
+        graphics_draw_text(ctx, "N", climacons, GRect(cx - SY(25), SY(20) + MOON_NUDGE, SY(50), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     }
 
-    // Draw the number metric perfectly aligned with the weather temperature height
-    graphics_draw_text(ctx, metric_text, metric_font, GRect(0, SY(42), SY(50), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+    graphics_context_set_text_color(ctx, theme.fg);
+    // Draw the number metric aligned with the weather temperature height, stepping
+    // down to a smaller font if it would run into the clock digits
+    int clock_left = clock_left_edge();
+    int max_w = metric_max_width(cx, clock_left);
+    // Start at the weather temperature's font: Gothic 28 on Emery, Gothic 24 elsewhere.
+    const bool big = device_height > 168;
+    const char *font_keys[] = { big ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24,
+                                big ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18,
+                                big ? FONT_KEY_GOTHIC_18 : FONT_KEY_GOTHIC_14 };
+    const int font_nudge[] = { 0, 3, 6 };
+    int fi = 0;
+    GSize metric_size = GSize(0, 0);
+    for (; fi < 3; fi++) {
+      metric_font = fonts_get_system_font(font_keys[fi]);
+      metric_size = graphics_text_layout_get_content_size(metric_text, metric_font,
+          GRect(0, 0, 200, 40), GTextOverflowModeWordWrap, GTextAlignmentLeft);
+      if (metric_size.w <= max_w) break;
+    }
+    if (fi == 3) fi = 2;
+    int box_w = metric_size.w + 6;
+    int mx = metric_center(cx, clock_left, metric_size.w);
+    graphics_draw_text(ctx, metric_text, metric_font, GRect(mx - box_w / 2, SY(42) + WEATHER_TEMP_NUDGE + font_nudge[fi], box_w, SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
   }
 #endif
 }
@@ -443,10 +813,11 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
   int font_vert_offset = 0;
 
   if (settings.grid) {
-    setInvColors(ctx);
+    graphics_context_set_fill_color(ctx, theme.grid);
     graphics_fill_rect(ctx, GRect (CAL_LEFT + CAL_GAP, cal_height - CAL_GAP, device_width - 2 * (CAL_LEFT + CAL_GAP), cal_height * weeks), 0, GCornerNone);
-    setColors(ctx);
   }
+  setColors(ctx);
+  graphics_context_set_text_color(ctx, theme.secondary);
 
   for (int col = 0; col < CAL_DAYS; col++) {
     int weekday = col + settings.dayOfWeekOffset;
@@ -455,12 +826,14 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
     if (col == specialDay) {
       current = cal_bold;
       font_vert_offset = -3;
+      if (!gcolor_equal(theme.today, theme.fg)) { graphics_context_set_text_color(ctx, theme.today); }
     }
 
     graphics_draw_text(ctx, lang_gen.abbrDaysOfWeek[weekday], current, GRect(cal_width * col + CAL_LEFT + CAL_GAP, CAL_GAP + font_vert_offset, cal_width, cal_height), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     if (col == specialDay) {
       current = cal_normal;
       font_vert_offset = 0;
+      graphics_context_set_text_color(ctx, theme.secondary);
     }
   }
 
@@ -474,9 +847,14 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
   for (int row = 1; row <= 3; row++) {
     week++;
     for (int col = 0; col < CAL_DAYS; col++) {
+      int cell = col + 7 * (row - 1);
+      bool past = cell < specialDay + 7 * (specialRow - 1);
+      graphics_context_set_text_color(ctx, past ? theme.muted : theme.fg);
+
       if ( row == specialRow && col == specialDay) {
         if (settings.day_invert) {
-          setInvColors(ctx);
+          graphics_context_set_fill_color(ctx, theme.today);
+          graphics_context_set_text_color(ctx, theme.today_text);
         }
         current = bold;
         font_vert_offset = -3;
@@ -485,7 +863,7 @@ void calendar_layer_update_callback(Layer *me, GContext* ctx) {
       graphics_fill_rect(ctx, GRect (cal_width * col + CAL_LEFT + CAL_GAP, cal_height * week, cal_width - CAL_GAP, cal_height - CAL_GAP), 0, GCornerNone);
 
       char date_text[3];
-      snprintf(date_text, sizeof(date_text), "%d", calendar[col + 7 * (row - 1)]);
+      snprintf(date_text, sizeof(date_text), "%d", calendar[cell]);
       graphics_draw_text(ctx, date_text, current, GRect(cal_width * col + CAL_LEFT, cal_height * week - CAL_GAP + font_vert_offset, cal_width, cal_height), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
 
       if ( row == specialRow && col == specialDay) {
@@ -821,8 +1199,12 @@ void battery_layer_update_callback(Layer *me, GContext* ctx) {
                                 s_batt_nib_height));
 
   uint8_t battery_meter = battery_percent * (s_batt_width - 4) / 100;
-  GColor fill_color = settings.inverted ? GColorBlack : GColorWhite;
-  GColor empty_color = settings.inverted ? GColorWhite : GColorBlack;
+  GColor fill_color = theme.fg;
+  GColor empty_color = theme.bg;
+  bool status = status_colors_on();
+  if (status) {
+    fill_color = battery_status_color(battery_percent);
+  }
 
   graphics_context_set_fill_color(ctx, fill_color);
   graphics_fill_rect(ctx, GRect(stat_batt_left + 2, s_batt_top + 2, battery_meter, s_batt_height - 4), 0, GCornerNone);
@@ -834,7 +1216,8 @@ void battery_layer_update_callback(Layer *me, GContext* ctx) {
   int text_y_offset = (device_height > 168) ? 3 : 2;
   GRect tb = GRect(stat_batt_left, s_batt_top - text_y_offset, s_batt_width, s_batt_height + 4);
 
-  GColor text_color = (battery_percent >= 50) ? empty_color : fill_color;
+  // Below 50% the digits sit mostly over the empty part of the gauge.
+  GColor text_color = (battery_percent >= 50) ? (status ? gcolor_legible_over(fill_color) : empty_color) : theme.fg;
   GColor outline_color = (battery_percent >= 50) ? fill_color : empty_color;
 
   graphics_context_set_text_color(ctx, outline_color);
@@ -993,15 +1376,18 @@ void toggle_phone_battery_display() {
   }
 }
 
+static void set_connection_icon(void) {
+  bitmap_layer_set_bitmap(bmp_connection_layer, bluetooth_connected ? image_connection_icon : image_noconnection_icon);
+}
+
 void update_connection() {
   text_layer_set_text(text_connection_layer, bluetooth_connected ? lang_gen.statuses[0] : lang_gen.statuses[1]) ;
   if (bluetooth_connected) {
     generate_vibe(settings.vibe_pat_connect);
-    bitmap_layer_set_bitmap(bmp_connection_layer, image_connection_icon);
   } else {
     generate_vibe(settings.vibe_pat_disconnect);
-    bitmap_layer_set_bitmap(bmp_connection_layer, image_noconnection_icon);
   }
+  set_connection_icon();
 }
 
 static void handle_bluetooth(bool connected) {
@@ -1073,9 +1459,71 @@ bool hourvibe_period_check() {
   return vibe_period_active;
 }
 
+#if defined(PBL_COLOR)
+// The icons are white glyphs on black tiles. Recolor them so the glyph takes
+// glyph_color and the tile takes the background, blending in between.
+static GColor tint_color(GColor src, GColor glyph_color, GColor tile_color) {
+  int t = src.r + src.g + src.b;
+  GColor out = src;
+  out.r = (tile_color.r * (9 - t) + glyph_color.r * t + 4) / 9;
+  out.g = (tile_color.g * (9 - t) + glyph_color.g * t + 4) / 9;
+  out.b = (tile_color.b * (9 - t) + glyph_color.b * t + 4) / 9;
+  return out;
+}
+
+static void tint_icon(GBitmap *bitmap, GColor glyph_color, GColor tile_color) {
+  GBitmapFormat format = gbitmap_get_format(bitmap);
+  GColor *palette = gbitmap_get_palette(bitmap);
+  if (palette) {
+    int colors = (format == GBitmapFormat1BitPalette) ? 2 : (format == GBitmapFormat2BitPalette) ? 4 : 16;
+    for (int i = 0; i < colors; i++) {
+      palette[i] = tint_color(palette[i], glyph_color, tile_color);
+    }
+  } else if (format == GBitmapFormat8Bit) {
+    GRect bounds = gbitmap_get_bounds(bitmap);
+    uint8_t *data = gbitmap_get_data(bitmap);
+    int stride = gbitmap_get_bytes_per_row(bitmap);
+    for (int y = 0; y < bounds.size.h; y++) {
+      for (int x = 0; x < bounds.size.w; x++) {
+        GColor *pixel = (GColor *)&data[y * stride + x];
+        *pixel = tint_color(*pixel, glyph_color, tile_color);
+      }
+    }
+  }
+}
+#endif
+
+static GBitmap *load_icon(uint32_t resource_id, GColor glyph_color) {
+  GBitmap *bitmap = gbitmap_create_with_resource(resource_id);
+#if defined(PBL_COLOR)
+  // The plain black and white look keeps the original icons untouched.
+  if (bitmap && !plain_look()) {
+    tint_icon(bitmap, glyph_color, theme.bg);
+  }
+#endif
+  return bitmap;
+}
+
+// (Re)create the status icons in the current theme's colors. The bitmaps are
+// recolored in place, so they are reloaded from the resources on every theme change.
+static void load_icons(void) {
+  GColor bt_off_color = status_colors_on() ? GColorRed : theme.fg;
+  GColor bt_on = semantic_colors_on() ? bt_on_color() : theme.fg;
+  gbitmap_destroy(image_connection_icon);
+  gbitmap_destroy(image_noconnection_icon);
+  gbitmap_destroy(image_charging_icon);
+  gbitmap_destroy(image_hourvibe_icon);
+  gbitmap_destroy(image_dnd_icon);
+  image_connection_icon = load_icon(RESOURCE_ID_IMAGE_BT_LINKED_ICON, bt_on);
+  image_noconnection_icon = load_icon(RESOURCE_ID_IMAGE_BT_UNLINK_ICON, bt_off_color);
+  image_charging_icon = load_icon(RESOURCE_ID_IMAGE_CHARGING_ICON, theme.fg);
+  image_hourvibe_icon = load_icon(RESOURCE_ID_IMAGE_HOURVIBE_ICON, theme.fg);
+  image_dnd_icon = load_icon(RESOURCE_ID_IMAGE_DONOTDISTURB_ICON, theme.fg);
+}
+
 void set_layer_attr(TextLayer *textlayer, GTextAlignment Alignment) {
   text_layer_set_text_alignment(textlayer, Alignment);
-  text_layer_set_text_color(textlayer, settings.inverted ? GColorBlack : GColorWhite);
+  text_layer_set_text_color(textlayer, theme.fg);
   text_layer_set_background_color(textlayer, GColorClear);
 }
 
@@ -1090,7 +1538,7 @@ static void window_load(Window *window) {
   s_time_font = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_FUTURA_CONDENSED_65));
 #endif
 
-  climacons = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_CLIMACONS_32));
+  climacons = fonts_load_custom_font(resource_get_handle(CLIMACONS_RESOURCE));
   cal_normal = fonts_get_system_font(FONT_KEY_GOTHIC_14);
   cal_bold   = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
 
@@ -1127,17 +1575,12 @@ static void window_load(Window *window) {
   layer_add_child(window_layer, slot_bot);
   GRect slot_bot_bounds = layer_get_bounds(slot_bot);
 
-  bmp_connection_layer = bitmap_layer_create( GRect((device_width / 2) - 10, STAT_BT_ICON_TOP, 20, 20) );
+  bmp_connection_layer = bitmap_layer_create( GRect((device_width / 2) - STAT_ICON_SIZE / 2, STAT_BT_ICON_TOP, STAT_ICON_SIZE, STAT_ICON_SIZE) );
   layer_add_child(statusbar, bitmap_layer_get_layer(bmp_connection_layer));
 
-  image_connection_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BT_LINKED_ICON);
-  image_noconnection_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BT_UNLINK_ICON);
-
-  bmp_charging_layer = bitmap_layer_create( GRect(SX(STAT_CHRG_ICON_LEFT), STAT_CHRG_ICON_TOP, 20, 20) );
+  bmp_charging_layer = bitmap_layer_create( GRect(SX(STAT_CHRG_ICON_LEFT), STAT_CHRG_ICON_TOP, STAT_ICON_SIZE, STAT_ICON_SIZE) );
   layer_add_child(statusbar, bitmap_layer_get_layer(bmp_charging_layer));
-  image_charging_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_CHARGING_ICON);
-  image_hourvibe_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_HOURVIBE_ICON);
-  image_dnd_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_DONOTDISTURB_ICON);
+  load_icons();
 
   dnd_period_check();
   hourvibe_period_check();
@@ -1238,7 +1681,7 @@ static void window_load(Window *window) {
   statusbar_visible();
   toggle_statusbar();
 
-  window_set_background_color(window, settings.inverted ? GColorWhite : GColorBlack);
+  theme_apply();
 }
 
 static void window_unload(Window *window) {
@@ -1292,8 +1735,9 @@ static void deinit(void) {
     persist_write_int(PK_PHONE_BATT, cached_phone_battery);
   }
 
-#if defined(PBL_PLATFORM_EMERY)
-  if (cached_bpm > 0) {
+#if defined(HAS_COMPLICATION)
+  health_service_events_unsubscribe();
+  if (cached_bpm > 0 && hrm_present()) {
     persist_write_int(PK_CACHED_BPM, cached_bpm);
   }
 #endif
@@ -1355,12 +1799,16 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
     }
   }
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   // Rotate first at the top of the hour so the newly selected metric is
   // refreshed immediately instead of briefly showing an hour-old cache.
   bool complication_changed = false;
   if ((units_changed & HOUR_UNIT) && complication_mode == MODE_ROTATE) {
     active_display_metric = next_rotated_metric(active_display_metric);
+    complication_changed = true;
+  }
+
+  if (refresh_auto_metric(currentTime->tm_min % 15 == 0)) {
     complication_changed = true;
   }
 
@@ -1483,12 +1931,18 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
     }
   }
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
+  Tuple *auto_fb = dict_find(received, MESSAGE_KEY_auto_fallback);
+  if (auto_fb != NULL) {
+    auto_fallback = (get_int(auto_fb) == MODE_STEPS) ? MODE_STEPS : MODE_WEATHER;
+    persist_write_int(PK_AUTO_FALLBACK, auto_fallback);
+  }
+
   Tuple *comp_mode = dict_find(received, MESSAGE_KEY_complication_mode);
   if (comp_mode != NULL) {
     int32_t requested_mode = get_int(comp_mode);
-    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_NONE) {
-      complication_mode = (uint8_t)requested_mode;
+    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_AUTO) {
+      complication_mode = usable_mode((uint8_t)requested_mode);
       persist_write_int(PK_COMPLICATION_MODE, complication_mode);
 
       if (complication_mode == MODE_ROTATE) {
@@ -1496,6 +1950,8 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
             (active_display_metric == MODE_WEATHER && adv_settings.weather_update == 0)) {
           active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
         }
+      } else if (complication_mode == MODE_AUTO) {
+        refresh_auto_metric(true);
       } else {
         active_display_metric = complication_mode;
       }
@@ -1512,6 +1968,7 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
       layer_mark_dirty(weather_layer);
     }
   }
+  sync_health_events();
 
   Tuple *tap_t = dict_find(received, MESSAGE_KEY_tap_to_cycle);
   if (tap_t != NULL) {
@@ -1530,21 +1987,51 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
     debug.language = (get_int(debuglang) != 0);
   }
 
+  bool theme_changed = false;
+
   Tuple *style_inv = dict_find(received, MESSAGE_KEY_style_inv);
   if (style_inv != NULL) {
     settings.inverted = get_int(style_inv);
-    GColor t_color = settings.inverted ? GColorBlack : GColorWhite;
-    window_set_background_color(window, settings.inverted ? GColorWhite : GColorBlack);
-    text_layer_set_text_color(date_layer, t_color);
-    text_layer_set_text_color(time_layer, t_color);
-    text_layer_set_text_color(week_layer, t_color);
-    text_layer_set_text_color(day_layer, t_color);
-    text_layer_set_text_color(ampm_layer, t_color);
-    text_layer_set_text_color(text_connection_layer, t_color);
-    text_layer_set_text_color(text_phone_battery_layer, t_color);
-    handle_battery(battery_state_service_peek());
-    layer_mark_dirty(window_get_root_layer(window));
+    theme_changed = true;
   }
+
+#if defined(PBL_COLOR)
+  Tuple *status_colors = dict_find(received, MESSAGE_KEY_status_colors);
+  if (status_colors != NULL) {
+    color_cfg.status_colors = (get_int(status_colors) != 0);
+    theme_changed = true;
+  }
+
+  Tuple *colored_icons = dict_find(received, MESSAGE_KEY_colored_icons);
+  if (colored_icons != NULL) {
+    color_cfg.colored_icons = (get_int(colored_icons) != 0);
+    theme_changed = true;
+  }
+
+  Tuple *color_time = dict_find(received, MESSAGE_KEY_color_time);
+  if (color_time != NULL) {
+    color_cfg.time_color = GColorFromHEX(get_int(color_time)).argb;
+    theme_changed = true;
+  }
+
+  Tuple *color_date = dict_find(received, MESSAGE_KEY_color_date);
+  if (color_date != NULL) {
+    color_cfg.date_color = GColorFromHEX(get_int(color_date)).argb;
+    theme_changed = true;
+  }
+
+  Tuple *color_today = dict_find(received, MESSAGE_KEY_color_today);
+  if (color_today != NULL) {
+    color_cfg.today_color = GColorFromHEX(get_int(color_today)).argb;
+    theme_changed = true;
+  }
+
+  Tuple *color_accent = dict_find(received, MESSAGE_KEY_color_accent);
+  if (color_accent != NULL) {
+    color_cfg.accent_color = GColorFromHEX(get_int(color_accent)).argb;
+    theme_changed = true;
+  }
+#endif
 
   Tuple *style_day_inv = dict_find(received, MESSAGE_KEY_style_day_inv);
   if (style_day_inv != NULL) {
@@ -1705,12 +2192,18 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
     }
   }
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   if (complication_mode == MODE_ROTATE &&
       adv_settings.weather_update == 0 &&
       active_display_metric == MODE_WEATHER) {
     active_display_metric = MODE_STEPS;
     update_health_cache();
+    layer_mark_dirty(weather_layer);
+  }
+  if (complication_mode == MODE_AUTO && refresh_auto_metric(false)) {
+    if (active_display_metric != MODE_WEATHER) {
+      update_health_cache();
+    }
     layer_mark_dirty(weather_layer);
   }
 #endif
@@ -1763,6 +2256,14 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
     }
   }
 
+  if (theme_changed) {
+    theme_resolve();
+    load_icons();
+    set_connection_icon();
+    set_status_charging_icon();
+    theme_apply();
+  }
+
   vibe_suppression = true;
   update_connection();
   handle_vibe_suppression();
@@ -1773,6 +2274,7 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
   persist_write_data(PK_LANG_DAYS, &lang_days, sizeof(lang_days) );
   persist_write_data(PK_DEBUGGING, &debug, sizeof(debug) );
   persist_write_data(PK_ADV_SETTINGS, &adv_settings, sizeof(adv_settings) );
+  persist_write_data(PK_COLORS, &color_cfg, sizeof(color_cfg) );
 
   update_datetime_layers();
   layer_mark_dirty(calendar_layer);
@@ -1787,6 +2289,7 @@ void my_in_rcv_handler(DictionaryIterator *received, void *context) {
       static char pb_text[10];
       snprintf(pb_text, sizeof(pb_text), "P: %d%%", pb_val);
       text_layer_set_text(text_phone_battery_layer, pb_text);
+      update_phone_battery_color();
     }
     if (dict_find(received, MESSAGE_KEY_message_type) == NULL) {
       return;
@@ -1867,6 +2370,15 @@ static void init(void) {
     }
   }
 
+#if defined(PBL_COLOR)
+  // Ignore anything stored under this key that is not a persist_colors (data
+  // left by a development build); the defaults are the original look.
+  if (persist_exists(PK_COLORS) && persist_get_size(PK_COLORS) == (int)sizeof(color_cfg)) {
+    persist_read_data(PK_COLORS, &color_cfg, sizeof(color_cfg) );
+  }
+#endif
+  theme_resolve();
+
   reset_legacy_russian_language();
 
   // Reject legacy/corrupt weather intervals that cannot be represented by
@@ -1899,17 +2411,26 @@ static void init(void) {
     }
   }
 
-#if defined(PBL_PLATFORM_EMERY)
+#if defined(HAS_COMPLICATION)
   complication_mode = MODE_WEATHER;
   if (persist_exists(PK_COMPLICATION_MODE)) {
     int32_t saved_mode = persist_read_int(PK_COMPLICATION_MODE);
-    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_NONE) {
-      complication_mode = (uint8_t)saved_mode;
+    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_AUTO) {
+      complication_mode = usable_mode((uint8_t)saved_mode);
     }
+  }
+
+  // Only an int holding MODE_STEPS selects steps; anything else (including
+  // stale data of another size under this key) means weather.
+  if (persist_exists(PK_AUTO_FALLBACK) && persist_get_size(PK_AUTO_FALLBACK) == (int)sizeof(int32_t)) {
+    auto_fallback = (persist_read_int(PK_AUTO_FALLBACK) == MODE_STEPS) ? MODE_STEPS : MODE_WEATHER;
   }
 
   if (complication_mode == MODE_ROTATE) {
     active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
+  } else if (complication_mode == MODE_AUTO) {
+    active_display_metric = auto_fallback_metric();
+    refresh_auto_metric(true);
   } else {
     active_display_metric = complication_mode;
   }
@@ -1921,6 +2442,7 @@ static void init(void) {
   if (active_display_metric != MODE_WEATHER && active_display_metric != MODE_NONE) {
     update_health_cache();
   }
+  sync_health_events();
 #endif
 
   if (DEBUGLOG == 1) { debug.general = true; }
