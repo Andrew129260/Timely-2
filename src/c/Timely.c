@@ -58,6 +58,7 @@ static int s_batt_width = 44;
 #define PK_WEATHER_COND 11
 #define PK_TAP_TO_CYCLE 12
 #define PK_WEATHER_TIMESTAMP 13
+#define PK_AUTO_FALLBACK 14
 
 #define MSG_VAL_TIMEZONE_OFFSET 103
 #define MSG_VAL_SEND_WATCH_VERSION 104
@@ -70,9 +71,11 @@ enum ComplicationMode {
   MODE_HEART = 2,
   MODE_SLEEP = 3,
   MODE_ROTATE = 4,
-  MODE_NONE = 5
+  MODE_NONE = 5,
+  MODE_AUTO = 6
 };
 static uint8_t complication_mode = MODE_WEATHER;
+static uint8_t auto_fallback = MODE_WEATHER;   // MODE_WEATHER or MODE_STEPS, used by MODE_AUTO
 static uint8_t active_display_metric = MODE_WEATHER;
 static int cached_steps = 0;
 static int cached_bpm = 0;
@@ -95,6 +98,19 @@ static uint8_t active_display_metric = MODE_WEATHER;
 #define STAT_BT_ICON_TOP 2
 #define STAT_CHRG_ICON_LEFT 76
 #define STAT_CHRG_ICON_TOP 2
+#if defined(PBL_PLATFORM_EMERY)
+// Emery has a larger weather glyph font; the temperature sits lower to clear it.
+#define CLIMACONS_RESOURCE RESOURCE_ID_FONT_CLIMACONS_50
+#define WEATHER_ICON_NUDGE -3
+#define WEATHER_ICON_GROW 4
+#define WEATHER_TEMP_NUDGE 6
+#else
+#define CLIMACONS_RESOURCE RESOURCE_ID_FONT_CLIMACONS_32
+#define WEATHER_ICON_NUDGE 0
+#define WEATHER_ICON_GROW 0
+#define WEATHER_TEMP_NUDGE 0
+#endif
+#define STAT_ICON_SIZE 20
 #define REL_CLOCK_DATE_LEFT 2
 #define REL_CLOCK_DATE_TOP 0
 #define REL_CLOCK_DATE_HEIGHT 30
@@ -179,7 +195,8 @@ static bool weather_needed(void) {
     return false;
   }
 #if defined(PBL_PLATFORM_EMERY)
-  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE;
+  return complication_mode == MODE_WEATHER || complication_mode == MODE_ROTATE ||
+         (complication_mode == MODE_AUTO && auto_fallback == MODE_WEATHER);
 #else
   return true;
 #endif
@@ -287,6 +304,134 @@ static bool update_health_cache(void) {
   return false;
 }
 
+#if defined(PBL_PLATFORM_EMERY)
+// Auto mode: look back this far for a finished sleep session, and keep showing
+// the sleep summary for this long after waking.
+#define AUTO_SLEEP_LOOKBACK_SEC (16 * 60 * 60)
+#define AUTO_SLEEP_SHOW_SEC (60 * 60)
+
+// End of the most recent finished sleep session. Scanning the activity history
+// is too costly for every minute, so it is cached and only rescanned every 15
+// minutes, on settings changes and when the watch sees you wake up.
+static time_t auto_last_sleep_end = 0;
+static bool auto_was_asleep = false;
+
+static bool last_sleep_end_cb(HealthActivity activity, time_t time_start, time_t time_end, void *context) {
+  *(time_t *)context = time_end;
+  return false;   // iterating backwards, so the first session is the most recent
+}
+
+static void scan_last_sleep_end(void) {
+  time_t now = time(NULL);
+  auto_last_sleep_end = 0;
+  health_service_activities_iterate(HealthActivitySleep, now - AUTO_SLEEP_LOOKBACK_SEC, now,
+                                    HealthIterationDirectionPast, last_sleep_end_cb, &auto_last_sleep_end);
+}
+
+// Auto's fallback, as steps when weather updates are turned off.
+static uint8_t auto_fallback_metric(void) {
+  return (auto_fallback == MODE_WEATHER && adv_settings.weather_update == 0) ? MODE_STEPS : auto_fallback;
+}
+
+// Pick what MODE_AUTO shows right now: sleep summary while asleep and for an
+// hour after waking, heart rate while walking/running/in a workout, otherwise
+// the configured fallback. Falls back too when health data is unavailable.
+static uint8_t auto_pick_metric(void) {
+  time_t now = time(NULL);
+  HealthServiceAccessibilityMask access =
+    health_service_metric_accessible(HealthMetricStepCount, time_start_of_today(), now);
+  if (!(access & HealthServiceAccessibilityMaskAvailable)) {
+    return auto_fallback_metric();
+  }
+
+  HealthActivityMask activities = health_service_peek_current_activities();
+  if (activities & (HealthActivitySleep | HealthActivityRestfulSleep)) {
+    auto_was_asleep = true;
+    return MODE_SLEEP;
+  }
+  if (auto_was_asleep) {
+    // Just woke up: look for the finished session now rather than at the next
+    // 15-minute rescan.
+    auto_was_asleep = false;
+    scan_last_sleep_end();
+  }
+
+  if (auto_last_sleep_end > 0 && (now - auto_last_sleep_end) < AUTO_SLEEP_SHOW_SEC) {
+    return MODE_SLEEP;
+  }
+
+  if (activities & (HealthActivityWalk | HealthActivityRun | HealthActivityOpenWorkout)) {
+    return MODE_HEART;
+  }
+  return auto_fallback_metric();
+}
+
+// Health events wake the watchface every few seconds while you move, so Auto
+// decides what to show on the minute tick and subscribes only while it is
+// showing heart rate, to keep that number current during a workout.
+static bool health_subscribed = false;
+
+static void health_event_handler(HealthEventType event, void *context) {
+  if (event == HealthEventHeartRateUpdate && active_display_metric == MODE_HEART &&
+      update_health_cache()) {
+    layer_mark_dirty(weather_layer);
+  }
+}
+
+static void sync_health_events(void) {
+  bool want = (complication_mode == MODE_AUTO && active_display_metric == MODE_HEART);
+  if (want && !health_subscribed) {
+    health_subscribed = health_service_events_subscribe(health_event_handler, NULL);
+  } else if (!want && health_subscribed) {
+    health_service_events_unsubscribe();
+    health_subscribed = false;
+  }
+}
+
+// Re-evaluate MODE_AUTO. Returns true when the visible metric changed.
+// rescan_sleep re-reads the sleep history (see auto_last_sleep_end).
+static bool refresh_auto_metric(bool rescan_sleep) {
+  if (complication_mode != MODE_AUTO) {
+    return false;
+  }
+  if (rescan_sleep) {
+    scan_last_sleep_end();
+  }
+  uint8_t metric = auto_pick_metric();
+  bool changed = (metric != active_display_metric);
+  active_display_metric = metric;
+  sync_health_events();
+  return changed;
+}
+
+// Compact step count: 987, 4.2k, 10.5k, 105k (truncated, never rounded up).
+static void format_steps(char *buf, size_t len, int steps) {
+  if (steps < 1000) {
+    snprintf(buf, len, "%d", steps);
+  } else if (steps < 100000) {
+    snprintf(buf, len, "%d.%dk", steps / 1000, (steps % 1000) / 100);
+  } else {
+    snprintf(buf, len, "%dk", steps / 1000);
+  }
+}
+
+// Width available to the metric text, which is centred on cx, before it would
+// run into the clock digits (whose left edge shifts with 1- vs 2-digit hours).
+static int metric_max_width(int cx) {
+  const char *time_str = text_layer_get_text(time_layer);
+  GRect tf = layer_get_frame(text_layer_get_layer(time_layer));
+  GFont time_font = s_time_font ? s_time_font : fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD);
+  int clock_left = device_width;
+  if (time_str) {
+    GSize ts = graphics_text_layout_get_content_size(time_str, time_font,
+        GRect(0, 0, 2 * device_width, tf.size.h), GTextOverflowModeWordWrap, GTextAlignmentLeft);
+    clock_left = tf.origin.x + tf.size.w - ts.w;
+  }
+  int right_room = clock_left - 2 - cx;
+  return 2 * (right_room < cx ? right_room : cx);
+}
+#endif
+
 void weather_layer_update_callback(Layer *me, GContext* ctx) {
   (void)me;
   setColors(ctx);
@@ -306,8 +451,8 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
     }
     snprintf(cond_current, sizeof(cond_current), "%s", weather.condition);
 
-    graphics_draw_text(ctx, cond_current, climacons, GRect(2, SY(16), SY(34), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
-    graphics_draw_text(ctx, temp_current, fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24), GRect(2, SY(42), SY(36), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, cond_current, climacons, GRect(2, SY(16) + WEATHER_ICON_NUDGE, SY(34) + WEATHER_ICON_GROW, SY(34) + WEATHER_ICON_GROW), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, temp_current, fonts_get_system_font(device_height > 168 ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24), GRect(2, SY(42) + WEATHER_TEMP_NUDGE, SY(36), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
 
 #if defined(PBL_PLATFORM_EMERY)
   } else {
@@ -325,43 +470,61 @@ void weather_layer_update_callback(Layer *me, GContext* ctx) {
     graphics_context_set_antialiased(ctx, true);
 
     // Establish the center coordinates for the icon drawing area
-    int cx = SY(25);
+    // Centre the metrics on the same column as the weather glyph and temperature
+    int cx = 2 + SY(18);
 
     if (active_display_metric == MODE_STEPS) {
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_steps);
-        int cy_steps = SY(28);
+        format_steps(metric_text, sizeof(metric_text), cached_steps);
+        int cy_steps = SY(30);
 
         // Draw Left Footprint
-        graphics_fill_rect(ctx, GRect(cx - 8, cy_steps, 6, 10), 3, GCornersAll);
+        graphics_fill_rect(ctx, GRect(cx - 11, cy_steps, 8, 14), 4, GCornersAll);
         // Draw Right Footprint
-        graphics_fill_rect(ctx, GRect(cx + 2, cy_steps - 4, 6, 10), 3, GCornersAll);
+        graphics_fill_rect(ctx, GRect(cx + 3, cy_steps - 6, 8, 14), 4, GCornersAll);
     }
     else if (active_display_metric == MODE_HEART) {
-        snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
-        int cy_heart = SY(26);
-        int r = 4;
+        if (cached_bpm > 0) {
+          snprintf(metric_text, sizeof(metric_text), "%d", cached_bpm);
+        } else {
+          snprintf(metric_text, sizeof(metric_text), "--");
+        }
+        int r = 6;                // lobe radius; the point keeps its 16 px length
+        int cy_heart = SY(31) - 1;   // row of the lobe centres; the heart spans cy-r .. cy+16
+        int tri_h = 16;
 
         // Draw Heart Lobes
-        graphics_fill_circle(ctx, GPoint(cx - r, cy_heart - r), r);
-        graphics_fill_circle(ctx, GPoint(cx + r, cy_heart - r), r);
+        graphics_fill_circle(ctx, GPoint(cx - r, cy_heart), r);
+        graphics_fill_circle(ctx, GPoint(cx + r, cy_heart), r);
 
-        // Fill the 1px center gap to make a perfect pixel heart
-        graphics_fill_rect(ctx, GRect(cx - r, cy_heart - r, r*2 + 1, r + 1), 0, GCornerNone);
-
-        // Draw the bottom triangle of the heart using stacked horizontal lines
-        for (int i = 0; i <= 8; i++) {
-            graphics_draw_line(ctx, GPoint(cx - 8 + i, cy_heart + 1 + i), GPoint(cx + 8 - i, cy_heart + 1 + i));
+        // Bottom triangle, starting at the lobes' outer edges (half-width 2r) so the sides don't pinch
+        for (int i = 0; i <= tri_h; i++) {
+            int half = 2 * r * (tri_h - i) / tri_h;
+            graphics_fill_rect(ctx, GRect(cx - half, cy_heart + i, 2 * half + 1, 1), 0, GCornerNone);
         }
     }
     else if (active_display_metric == MODE_SLEEP) {
-        snprintf(metric_text, sizeof(metric_text), "%dh %dm", cached_sleep_hours, cached_sleep_mins);
+        snprintf(metric_text, sizeof(metric_text), "%dh%02d", cached_sleep_hours, cached_sleep_mins);
 
         // Draw Moon using the weather font, pushed down to SY(20) to match
-        graphics_draw_text(ctx, "N", climacons, GRect(0, SY(20), SY(50), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+        graphics_draw_text(ctx, "N", climacons, GRect(cx - SY(25), SY(20), SY(50), SY(34)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     }
 
-    // Draw the number metric perfectly aligned with the weather temperature height
-    graphics_draw_text(ctx, metric_text, metric_font, GRect(0, SY(42), SY(50), SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+    // Draw the number metric aligned with the weather temperature height, stepping
+    // down to a smaller font if it would run into the clock digits
+    int max_w = metric_max_width(cx);
+    const char *font_keys[] = { FONT_KEY_GOTHIC_28, FONT_KEY_GOTHIC_24, FONT_KEY_GOTHIC_18 };
+    const int font_nudge[] = { 0, 3, 6 };
+    int fi = 0;
+    GSize metric_size = GSize(0, 0);
+    for (; fi < 3; fi++) {
+      metric_font = fonts_get_system_font(font_keys[fi]);
+      metric_size = graphics_text_layout_get_content_size(metric_text, metric_font,
+          GRect(0, 0, 200, 40), GTextOverflowModeWordWrap, GTextAlignmentLeft);
+      if (metric_size.w <= max_w) break;
+    }
+    if (fi == 3) fi = 2;
+    int box_w = metric_size.w + 6;
+    graphics_draw_text(ctx, metric_text, metric_font, GRect(cx - box_w / 2, SY(42) + WEATHER_TEMP_NUDGE + font_nudge[fi], box_w, SY(36)), GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
   }
 #endif
 }
@@ -1090,7 +1253,7 @@ static void window_load(Window *window) {
   s_time_font = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_FUTURA_CONDENSED_65));
 #endif
 
-  climacons = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_CLIMACONS_32));
+  climacons = fonts_load_custom_font(resource_get_handle(CLIMACONS_RESOURCE));
   cal_normal = fonts_get_system_font(FONT_KEY_GOTHIC_14);
   cal_bold   = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
 
@@ -1127,13 +1290,13 @@ static void window_load(Window *window) {
   layer_add_child(window_layer, slot_bot);
   GRect slot_bot_bounds = layer_get_bounds(slot_bot);
 
-  bmp_connection_layer = bitmap_layer_create( GRect((device_width / 2) - 10, STAT_BT_ICON_TOP, 20, 20) );
+  bmp_connection_layer = bitmap_layer_create( GRect((device_width / 2) - STAT_ICON_SIZE / 2, STAT_BT_ICON_TOP, STAT_ICON_SIZE, STAT_ICON_SIZE) );
   layer_add_child(statusbar, bitmap_layer_get_layer(bmp_connection_layer));
 
   image_connection_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BT_LINKED_ICON);
   image_noconnection_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BT_UNLINK_ICON);
 
-  bmp_charging_layer = bitmap_layer_create( GRect(SX(STAT_CHRG_ICON_LEFT), STAT_CHRG_ICON_TOP, 20, 20) );
+  bmp_charging_layer = bitmap_layer_create( GRect(SX(STAT_CHRG_ICON_LEFT), STAT_CHRG_ICON_TOP, STAT_ICON_SIZE, STAT_ICON_SIZE) );
   layer_add_child(statusbar, bitmap_layer_get_layer(bmp_charging_layer));
   image_charging_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_CHARGING_ICON);
   image_hourvibe_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_HOURVIBE_ICON);
@@ -1293,6 +1456,7 @@ static void deinit(void) {
   }
 
 #if defined(PBL_PLATFORM_EMERY)
+  health_service_events_unsubscribe();
   if (cached_bpm > 0) {
     persist_write_int(PK_CACHED_BPM, cached_bpm);
   }
@@ -1361,6 +1525,10 @@ void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed)
   bool complication_changed = false;
   if ((units_changed & HOUR_UNIT) && complication_mode == MODE_ROTATE) {
     active_display_metric = next_rotated_metric(active_display_metric);
+    complication_changed = true;
+  }
+
+  if (refresh_auto_metric(currentTime->tm_min % 15 == 0)) {
     complication_changed = true;
   }
 
@@ -1484,10 +1652,16 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
   }
 
 #if defined(PBL_PLATFORM_EMERY)
+  Tuple *auto_fb = dict_find(received, MESSAGE_KEY_auto_fallback);
+  if (auto_fb != NULL) {
+    auto_fallback = (get_int(auto_fb) == MODE_STEPS) ? MODE_STEPS : MODE_WEATHER;
+    persist_write_int(PK_AUTO_FALLBACK, auto_fallback);
+  }
+
   Tuple *comp_mode = dict_find(received, MESSAGE_KEY_complication_mode);
   if (comp_mode != NULL) {
     int32_t requested_mode = get_int(comp_mode);
-    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_NONE) {
+    if (requested_mode >= MODE_STEPS && requested_mode <= MODE_AUTO) {
       complication_mode = (uint8_t)requested_mode;
       persist_write_int(PK_COMPLICATION_MODE, complication_mode);
 
@@ -1496,6 +1670,8 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
             (active_display_metric == MODE_WEATHER && adv_settings.weather_update == 0)) {
           active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
         }
+      } else if (complication_mode == MODE_AUTO) {
+        refresh_auto_metric(true);
       } else {
         active_display_metric = complication_mode;
       }
@@ -1512,6 +1688,7 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
       layer_mark_dirty(weather_layer);
     }
   }
+  sync_health_events();
 
   Tuple *tap_t = dict_find(received, MESSAGE_KEY_tap_to_cycle);
   if (tap_t != NULL) {
@@ -1713,6 +1890,12 @@ void in_configuration_handler(DictionaryIterator *received, void *context) {
     update_health_cache();
     layer_mark_dirty(weather_layer);
   }
+  if (complication_mode == MODE_AUTO && refresh_auto_metric(false)) {
+    if (active_display_metric != MODE_WEATHER) {
+      update_health_cache();
+    }
+    layer_mark_dirty(weather_layer);
+  }
 #endif
 
   statusbar_visible();
@@ -1903,13 +2086,22 @@ static void init(void) {
   complication_mode = MODE_WEATHER;
   if (persist_exists(PK_COMPLICATION_MODE)) {
     int32_t saved_mode = persist_read_int(PK_COMPLICATION_MODE);
-    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_NONE) {
+    if (saved_mode >= MODE_STEPS && saved_mode <= MODE_AUTO) {
       complication_mode = (uint8_t)saved_mode;
     }
   }
 
+  // Only an int holding MODE_STEPS selects steps; anything else (including
+  // stale data of another size under this key) means weather.
+  if (persist_exists(PK_AUTO_FALLBACK) && persist_get_size(PK_AUTO_FALLBACK) == (int)sizeof(int32_t)) {
+    auto_fallback = (persist_read_int(PK_AUTO_FALLBACK) == MODE_STEPS) ? MODE_STEPS : MODE_WEATHER;
+  }
+
   if (complication_mode == MODE_ROTATE) {
     active_display_metric = adv_settings.weather_update ? MODE_WEATHER : MODE_STEPS;
+  } else if (complication_mode == MODE_AUTO) {
+    active_display_metric = auto_fallback_metric();
+    refresh_auto_metric(true);
   } else {
     active_display_metric = complication_mode;
   }
@@ -1921,6 +2113,7 @@ static void init(void) {
   if (active_display_metric != MODE_WEATHER && active_display_metric != MODE_NONE) {
     update_health_cache();
   }
+  sync_health_events();
 #endif
 
   if (DEBUGLOG == 1) { debug.general = true; }
