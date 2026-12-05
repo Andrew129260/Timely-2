@@ -1,4 +1,4 @@
-I have kept the original spirit of the original with a few twists.
+I have kept the spirit of the original with a few twists.
 
 1.) Major thanks to https://github.com/blkuhr for helping with the new color themes, the improved icon placements, and the other customization options in this new release! They are the reason for the main improvements in this release!
 
