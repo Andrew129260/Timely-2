@@ -94,46 +94,45 @@
             "idle_stop",
             "weather_update",
             "complication_mode",
-            "tap_to_cycle"
+            "tap_to_cycle",
+            "color_preset",
+            "status_colors",
+            "color_time",
+            "color_date",
+            "color_today",
+            "color_accent",
+            "colored_icons"
         ],
         "projectType": "native",
         "resources": {
             "media": [
                 {
-                    "file": "images/timely_app_lg.png",
-                    "name": "IMAGE_APP_LARGE",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/timely_app_sm.png",
-                    "name": "IMAGE_APP_SMALL",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
+                    "file": "fonts/Climacons.ttf",
+                    "name": "FONT_CLIMACONS_32",
+                    "targetPlatforms": [
+                        "aplite",
+                        "basalt",
+                        "diorite",
+                        "flint"
+                    ],
+                    "type": "font"
                 },
                 {
                     "file": "fonts/Climacons.ttf",
-                    "name": "FONT_CLIMACONS_32",
-                    "targetPlatforms": null,
+                    "name": "FONT_CLIMACONS_48",
+                    "targetPlatforms": [
+                        "emery"
+                    ],
                     "type": "font"
                 },
                 {
+                    "characterRegex": "[0-9:]",
                     "file": "fonts/futura_condensed_bold-webfont.ttf",
                     "name": "FONT_FUTURA_CONDENSED_65",
-                    "targetPlatforms": null,
+                    "targetPlatforms": [
+                        "emery"
+                    ],
                     "type": "font"
-                },
-                {
-                    "file": "images/airplane.png",
-                    "name": "IMAGE_ICON_PLANE",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/bluetooth_20_20.png",
-                    "name": "IMAGE_BT_LINK_ICON",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
                 },
                 {
                     "file": "images/bluetooth_thick_20_20.png",
@@ -166,13 +165,7 @@
                     "type": "bitmap"
                 },
                 {
-                    "file": "images/menu_icon_timely_dark.png",
-                    "name": "IMAGE_MENU_ICON_DARK",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/menu_icon_timely light.png",
+                    "file": "images/menu_icon_timely_light.png",
                     "menuIcon": true,
                     "name": "IMAGE_MENU_ICON_LIGHT",
                     "targetPlatforms": null,
@@ -195,15 +188,25 @@
                     "domains": [
                         "api.open-meteo.com"
                     ]
-                }
+                },
+                "reason": "To download current weather forecasts from Open-Meteo",
+                "required": false
             },
-            "Location",
-            "Health"
+            {
+                "name": "Location",
+                "reason": "To fetch local weather and sunrise/sunset times",
+                "required": false
+            },
+            {
+                "name": "Health",
+                "reason": "To show steps, heart rate, and sleep complications",
+                "required": false
+            }
         ],
         "uuid": "d5a38a50-c240-4da9-aa64-bfb52b95f4c1",
         "watchapp": {
             "watchface": true
         }
     },
-    "version": "6.6.0"
+    "version": "7.0.0"
 }

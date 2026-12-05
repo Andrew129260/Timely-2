@@ -1,45 +1,153 @@
 var Clay = require('@rebble/clay');
-var clayConfig = require('./config.json');
+var fullClayConfig = require('./config.json');
 
-// Filter manually because this Clay version predates Emery's capability names.
-var watchInfo = null;
-try { watchInfo = Pebble.getActiveWatchInfo(); } catch (ignore) {}
+var detectedPlatform = null;
+var detectedModel = null;
+var clayInstance = null;
+var clayInstancePlatform = null;
 
-if (!watchInfo || watchInfo.platform !== 'emery') {
-  clayConfig.forEach(function (section) {
-    if (section.items) {
-      section.items = section.items.filter(function (item) {
-        return item.messageKey !== 'complication_mode' &&
-               item.messageKey !== 'tap_to_cycle';
-      });
+function getWatchPlatform() {
+  try {
+    if (typeof Pebble !== 'undefined' && typeof Pebble.getActiveWatchInfo === 'function') {
+      var info = Pebble.getActiveWatchInfo();
+      if (info && info.platform) {
+        detectedPlatform = info.platform;
+        detectedModel = info.model || null;
+        return detectedPlatform;
+      }
     }
-  });
+  } catch (ignore) {}
+  return detectedPlatform;
 }
 
-var clay = new Clay(clayConfig, null, {autoHandleEvents: false});
+function isEmeryWatch() {
+  return getWatchPlatform() === 'emery';
+}
+
+function supportsComplications() {
+  var platform = getWatchPlatform();
+  return platform === 'basalt' || platform === 'diorite' ||
+         platform === 'flint' || platform === 'emery';
+}
+
+function isColorWatch() {
+  var platform = getWatchPlatform();
+  return platform === 'basalt' || platform === 'emery';
+}
+
+function hasHeartRateSensor() {
+  var platform = getWatchPlatform();
+  return platform === 'emery' ||
+         (platform === 'diorite' && detectedModel !== null &&
+          !/(^|_)se(_|$)/.test(String(detectedModel).toLowerCase()));
+}
+
+function buildClayConfig() {
+  return fullClayConfig.map(function (section) {
+    if (section.capabilities && section.capabilities.indexOf('COLOR') !== -1 && !isColorWatch()) {
+      return null;
+    }
+    if (!section.items) {
+      return section;
+    }
+    var clone = {};
+    Object.keys(section).forEach(function (k) {
+      // Capabilities are filtered explicitly above; drop the key so older Clay
+      // versions cannot reject Emery or choke if meta.activeWatchInfo is missing.
+      if (k === 'capabilities') {
+        return;
+      }
+      clone[k] = section[k];
+    });
+    clone.items = section.items.filter(function (item) {
+      if (item.messageKey === 'complication_mode') { return supportsComplications(); }
+      if (item.messageKey === 'tap_to_cycle') { return isEmeryWatch(); }
+      return true;
+    }).map(function (item) {
+      if (item.messageKey !== 'complication_mode' || hasHeartRateSensor()) { return item; }
+      var filtered = {};
+      Object.keys(item).forEach(function (key) { filtered[key] = item[key]; });
+      filtered.options = item.options.filter(function (option) { return String(option.value) !== '2'; });
+      return filtered;
+    });
+    return clone;
+  }).filter(function (section) { return !!section; });
+}
+
+function getClay() {
+  var targetKey = String(getWatchPlatform() || 'unknown') + '/' + String(detectedModel || '');
+  if (!clayInstance || clayInstancePlatform !== targetKey) {
+    // No custom color code is loaded for monochrome or unknown watches.
+    var customFn = isColorWatch() ? require('./custom-clay') : null;
+    clayInstance = new Clay(buildClayConfig(), customFn, { autoHandleEvents: false });
+    clayInstancePlatform = targetKey;
+  }
+  return clayInstance;
+}
+
+// Each time the page opens, rebuild Clay with color pickers holding the colors
+// readable on either background; the page shows only those readable in the
+// current Dark/Light mode. Saved colors outside that set are kept as extra
+// swatches so they are not reset.
+var COLOR_KEYS = ['color_time', 'color_date', 'color_today', 'color_accent'];
+
+function buildClay(settings) {
+  var colorWatch = isColorWatch();
+  var config = JSON.parse(JSON.stringify(buildClayConfig()));
+  var customFn = null;
+  var readable = null;
+  if (colorWatch) {
+    // Load color-only modules when actually opening a color watch's page.
+    var palette = require('./palette');
+    customFn = require('./custom-clay');
+    var saved = COLOR_KEYS.map(function (key) { return settings[key]; });
+    config.forEach(function (section) {
+      (section.items || []).forEach(function (item) {
+        if (item.type === 'color' && COLOR_KEYS.indexOf(item.messageKey) !== -1) {
+          item.layout = palette.buildPalette(saved);
+        }
+      });
+    });
+    readable = { dark: palette.readable(true), light: palette.readable(false) };
+  }
+  var rebuilt = new Clay(config, customFn, { autoHandleEvents: false });
+  var meta = JSON.parse(JSON.stringify(getClay().meta || {}));
+  try {
+    if (typeof Pebble !== 'undefined' && typeof Pebble.getActiveWatchInfo === 'function') {
+      var activeInfo = Pebble.getActiveWatchInfo();
+      if (activeInfo) {
+        meta.activeWatchInfo = activeInfo;
+      }
+    }
+  } catch (ignore) {}
+  meta.userData = readable ? { readable: readable } : {};
+  rebuilt.meta = meta;
+  clayInstance = rebuilt;
+  return rebuilt;
+}
 
 var translations = {
-    EN: { trans_connected: 'Linked', trans_disconnected: 'No Link', trans_abbr_sunday: 'Su', trans_abbr_monday: 'Mo', trans_abbr_tuesday: 'Tu', trans_abbr_wedsday: 'We', trans_abbr_thursday: 'Th', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Sa', trans_january: 'January', trans_february: 'February', trans_march: 'March', trans_april: 'April', trans_may: 'May', trans_june: 'June', trans_july: 'July', trans_august: 'August', trans_september: 'September', trans_october: 'October', trans_november: 'November', trans_december: 'December', trans_sunday: 'Sunday', trans_monday: 'Monday', trans_tuesday: 'Tuesday', trans_wedsday: 'Wednesday', trans_thursday: 'Thursday', trans_friday: 'Friday', trans_saturday: 'Saturday' },
+  EN: { trans_connected: 'Linked', trans_disconnected: 'No Link', trans_abbr_sunday: 'Su', trans_abbr_monday: 'Mo', trans_abbr_tuesday: 'Tu', trans_abbr_wedsday: 'We', trans_abbr_thursday: 'Th', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Sa', trans_january: 'January', trans_february: 'February', trans_march: 'March', trans_april: 'April', trans_may: 'May', trans_june: 'June', trans_july: 'July', trans_august: 'August', trans_september: 'September', trans_october: 'October', trans_november: 'November', trans_december: 'December', trans_sunday: 'Sunday', trans_monday: 'Monday', trans_tuesday: 'Tuesday', trans_wedsday: 'Wednesday', trans_thursday: 'Thursday', trans_friday: 'Friday', trans_saturday: 'Saturday' },
 
-    DA: { trans_connected: 'Forbundet', trans_disconnected: 'Afbrudt', trans_abbr_sunday: 'Sø', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'On', trans_abbr_thursday: 'To', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Lø', trans_january: 'Januar', trans_february: 'Februar', trans_march: 'Marts', trans_april: 'April', trans_may: 'Maj', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'August', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'Desember', trans_sunday: 'Søndag', trans_monday: 'Mandag', trans_tuesday: 'Tirsdag', trans_wedsday: 'Onsdag', trans_thursday: 'Torsdag', trans_friday: 'Fredag', trans_saturday: 'Lørdag' },
+  DA: { trans_connected: 'Forbundet', trans_disconnected: 'Afbrudt', trans_abbr_sunday: 'Sø', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'On', trans_abbr_thursday: 'To', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Lø', trans_january: 'Januar', trans_february: 'Februar', trans_march: 'Marts', trans_april: 'April', trans_may: 'Maj', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'August', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'Desember', trans_sunday: 'Søndag', trans_monday: 'Mandag', trans_tuesday: 'Tirsdag', trans_wedsday: 'Onsdag', trans_thursday: 'Torsdag', trans_friday: 'Fredag', trans_saturday: 'Lørdag' },
 
-    NL: { trans_connected: 'Verbonden', trans_disconnected: 'Geen link', trans_abbr_sunday: 'Zo', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Di', trans_abbr_wedsday: 'Wo', trans_abbr_thursday: 'Do', trans_abbr_friday: 'Vr', trans_abbr_saturday: 'Za', trans_january: 'Januari', trans_february: 'Februari', trans_march: 'Maart', trans_april: 'April', trans_may: 'Mei', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'Augustus', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'December', trans_sunday: 'Zondag', trans_monday: 'Maandag', trans_tuesday: 'Dinsdag', trans_wedsday: 'Woensdag', trans_thursday: 'Donderdag', trans_friday: 'Vrijdag', trans_saturday: 'Zaterdag' },
+  NL: { trans_connected: 'Verbonden', trans_disconnected: 'Geen link', trans_abbr_sunday: 'Zo', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Di', trans_abbr_wedsday: 'Wo', trans_abbr_thursday: 'Do', trans_abbr_friday: 'Vr', trans_abbr_saturday: 'Za', trans_january: 'Januari', trans_february: 'Februari', trans_march: 'Maart', trans_april: 'April', trans_may: 'Mei', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'Augustus', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'December', trans_sunday: 'Zondag', trans_monday: 'Maandag', trans_tuesday: 'Dinsdag', trans_wedsday: 'Woensdag', trans_thursday: 'Donderdag', trans_friday: 'Vrijdag', trans_saturday: 'Zaterdag' },
 
-    FI: { trans_connected: 'Kytketty', trans_disconnected: 'Katkaistu', trans_abbr_sunday: 'Su', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'Ke', trans_abbr_thursday: 'To', trans_abbr_friday: 'Pe', trans_abbr_saturday: 'La', trans_january: 'Tammikuu', trans_february: 'Helmikuu', trans_march: 'Maaliskuu', trans_april: 'Huhtikuu', trans_may: 'Toukokuu', trans_june: 'Kesäkuu', trans_july: 'Heinäkuu', trans_august: 'Elokuu', trans_september: 'Syyskuu', trans_october: 'Lokakuu', trans_november: 'Marraskuu', trans_december: 'Joulukuu', trans_sunday: 'Sunnuntai', trans_monday: 'Maanantai', trans_tuesday: 'Tiistai', trans_wedsday: 'Keskiviikko', trans_thursday: 'Torstai', trans_friday: 'Perjantai', trans_saturday: 'Lauantai' },
+  FI: { trans_connected: 'Kytketty', trans_disconnected: 'Katkaistu', trans_abbr_sunday: 'Su', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'Ke', trans_abbr_thursday: 'To', trans_abbr_friday: 'Pe', trans_abbr_saturday: 'La', trans_january: 'Tammikuu', trans_february: 'Helmikuu', trans_march: 'Maaliskuu', trans_april: 'Huhtikuu', trans_may: 'Toukokuu', trans_june: 'Kesäkuu', trans_july: 'Heinäkuu', trans_august: 'Elokuu', trans_september: 'Syyskuu', trans_october: 'Lokakuu', trans_november: 'Marraskuu', trans_december: 'Joulukuu', trans_sunday: 'Sunnuntai', trans_monday: 'Maanantai', trans_tuesday: 'Tiistai', trans_wedsday: 'Keskiviikko', trans_thursday: 'Torstai', trans_friday: 'Perjantai', trans_saturday: 'Lauantai' },
 
-    FR: { trans_connected: 'Connecté', trans_disconnected: 'Sans lien', trans_abbr_sunday: 'Di', trans_abbr_monday: 'Lu', trans_abbr_tuesday: 'Ma', trans_abbr_wedsday: 'Me', trans_abbr_thursday: 'Je', trans_abbr_friday: 'Ve', trans_abbr_saturday: 'Sa', trans_january: 'Janvier', trans_february: 'Février', trans_march: 'Mars', trans_april: 'Avril', trans_may: 'Mai', trans_june: 'Juin', trans_july: 'Juillet', trans_august: 'Août', trans_september: 'Septembre', trans_october: 'Octobre', trans_november: 'Novembre', trans_december: 'Décembre', trans_sunday: 'Dimanche', trans_monday: 'Lundi', trans_tuesday: 'Mardi', trans_wedsday: 'Mercredi', trans_thursday: 'Jeudi', trans_friday: 'Vendredi', trans_saturday: 'Samedi' },
+  FR: { trans_connected: 'Connecté', trans_disconnected: 'Sans lien', trans_abbr_sunday: 'Di', trans_abbr_monday: 'Lu', trans_abbr_tuesday: 'Ma', trans_abbr_wedsday: 'Me', trans_abbr_thursday: 'Je', trans_abbr_friday: 'Ve', trans_abbr_saturday: 'Sa', trans_january: 'Janvier', trans_february: 'Février', trans_march: 'Mars', trans_april: 'Avril', trans_may: 'Mai', trans_june: 'Juin', trans_july: 'Juillet', trans_august: 'Août', trans_september: 'Septembre', trans_october: 'Octobre', trans_november: 'Novembre', trans_december: 'Décembre', trans_sunday: 'Dimanche', trans_monday: 'Lundi', trans_tuesday: 'Mardi', trans_wedsday: 'Mercredi', trans_thursday: 'Jeudi', trans_friday: 'Vendredi', trans_saturday: 'Samedi' },
 
-    DE: { trans_connected: 'Verbunden', trans_disconnected: 'Getrennt', trans_abbr_sunday: 'So', trans_abbr_monday: 'Mo', trans_abbr_tuesday: 'Di', trans_abbr_wedsday: 'Mi', trans_abbr_thursday: 'Do', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Sa', trans_january: 'Januar', trans_february: 'Februar', trans_march: 'März', trans_april: 'April', trans_may: 'Mai', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'August', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'Dezember', trans_sunday: 'Sonntag', trans_monday: 'Montag', trans_tuesday: 'Dienstag', trans_wedsday: 'Mittwoch', trans_thursday: 'Donnerstag', trans_friday: 'Freitag', trans_saturday: 'Samstag' },
+  DE: { trans_connected: 'Verbunden', trans_disconnected: 'Getrennt', trans_abbr_sunday: 'So', trans_abbr_monday: 'Mo', trans_abbr_tuesday: 'Di', trans_abbr_wedsday: 'Mi', trans_abbr_thursday: 'Do', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Sa', trans_january: 'Januar', trans_february: 'Februar', trans_march: 'März', trans_april: 'April', trans_may: 'Mai', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'August', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'Dezember', trans_sunday: 'Sonntag', trans_monday: 'Montag', trans_tuesday: 'Dienstag', trans_wedsday: 'Mittwoch', trans_thursday: 'Donnerstag', trans_friday: 'Freitag', trans_saturday: 'Samstag' },
 
-    IT: { trans_connected: 'Connesso', trans_disconnected: 'Sconnesso', trans_abbr_sunday: 'Do', trans_abbr_monday: 'Lu', trans_abbr_tuesday: 'Ma', trans_abbr_wedsday: 'Me', trans_abbr_thursday: 'Gi', trans_abbr_friday: 'Ve', trans_abbr_saturday: 'Sa', trans_january: 'Gennaio', trans_february: 'Febbraio', trans_march: 'Marzo', trans_april: 'Aprile', trans_may: 'Maggio', trans_june: 'Giugno', trans_july: 'Luglio', trans_august: 'Agosto', trans_september: 'Settembre', trans_october: 'Ottobre', trans_november: 'Novembre', trans_december: 'Dicembre', trans_sunday: 'Domenica', trans_monday: 'Lunedì', trans_tuesday: 'Martedì', trans_wedsday: 'Mercoledì', trans_thursday: 'Giovedì', trans_friday: 'Venerdì', trans_saturday: 'Sabato' },
+  IT: { trans_connected: 'Connesso', trans_disconnected: 'Sconnesso', trans_abbr_sunday: 'Do', trans_abbr_monday: 'Lu', trans_abbr_tuesday: 'Ma', trans_abbr_wedsday: 'Me', trans_abbr_thursday: 'Gi', trans_abbr_friday: 'Ve', trans_abbr_saturday: 'Sa', trans_january: 'Gennaio', trans_february: 'Febbraio', trans_march: 'Marzo', trans_april: 'Aprile', trans_may: 'Maggio', trans_june: 'Giugno', trans_july: 'Luglio', trans_august: 'Agosto', trans_september: 'Settembre', trans_october: 'Ottobre', trans_november: 'Novembre', trans_december: 'Dicembre', trans_sunday: 'Domenica', trans_monday: 'Lunedì', trans_tuesday: 'Martedì', trans_wedsday: 'Mercoledì', trans_thursday: 'Giovedì', trans_friday: 'Venerdì', trans_saturday: 'Sabato' },
 
-    NO: { trans_connected: 'Tilkoblet', trans_disconnected: 'Frakoblet', trans_abbr_sunday: 'Sø', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'On', trans_abbr_thursday: 'To', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Lø', trans_january: 'Januar', trans_february: 'Februar', trans_march: 'Mars', trans_april: 'April', trans_may: 'Mai', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'August', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'Desember', trans_sunday: 'Søndag', trans_monday: 'Mandag', trans_tuesday: 'Tirsdag', trans_wedsday: 'Onsdag', trans_thursday: 'Torsdag', trans_friday: 'Fredag', trans_saturday: 'Lørdag' },
+  NO: { trans_connected: 'Tilkoblet', trans_disconnected: 'Frakoblet', trans_abbr_sunday: 'Sø', trans_abbr_monday: 'Ma', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'On', trans_abbr_thursday: 'To', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Lø', trans_january: 'Januar', trans_february: 'Februar', trans_march: 'Mars', trans_april: 'April', trans_may: 'Mai', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'August', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'Desember', trans_sunday: 'Søndag', trans_monday: 'Mandag', trans_tuesday: 'Tirsdag', trans_wedsday: 'Onsdag', trans_thursday: 'Torsdag', trans_friday: 'Fredag', trans_saturday: 'Lørdag' },
 
-    PT: { trans_connected: 'Conectado', trans_disconnected: 'Sem link', trans_abbr_sunday: 'Do', trans_abbr_monday: 'Sg', trans_abbr_tuesday: 'Te', trans_abbr_wedsday: 'Qr', trans_abbr_thursday: 'Qi', trans_abbr_friday: 'Sx', trans_abbr_saturday: 'Sb', trans_january: 'Janeiro', trans_february: 'Fevereiro', trans_march: 'Março', trans_april: 'Abril', trans_may: 'Maio', trans_june: 'Junho', trans_july: 'Julho', trans_august: 'Agosto', trans_september: 'Setembro', trans_october: 'Outubro', trans_november: 'Novembro', trans_december: 'Dezembro', trans_sunday: 'Domingo', trans_monday: 'Segunda', trans_tuesday: 'Terça', trans_wedsday: 'Quarta', trans_thursday: 'Quinta', trans_friday: 'Sexta', trans_saturday: 'Sábado' },
+  PT: { trans_connected: 'Conectado', trans_disconnected: 'Sem link', trans_abbr_sunday: 'Do', trans_abbr_monday: 'Sg', trans_abbr_tuesday: 'Te', trans_abbr_wedsday: 'Qr', trans_abbr_thursday: 'Qi', trans_abbr_friday: 'Sx', trans_abbr_saturday: 'Sb', trans_january: 'Janeiro', trans_february: 'Fevereiro', trans_march: 'Março', trans_april: 'Abril', trans_may: 'Maio', trans_june: 'Junho', trans_july: 'Julho', trans_august: 'Agosto', trans_september: 'Setembro', trans_october: 'Outubro', trans_november: 'Novembro', trans_december: 'Dezembro', trans_sunday: 'Domingo', trans_monday: 'Segunda', trans_tuesday: 'Terça', trans_wedsday: 'Quarta', trans_thursday: 'Quinta', trans_friday: 'Sexta', trans_saturday: 'Sábado' },
 
-    ES: { trans_connected: 'Conectado', trans_disconnected: 'Sin link', trans_abbr_sunday: 'Do', trans_abbr_monday: 'Lu', trans_abbr_tuesday: 'Ma', trans_abbr_wedsday: 'Mi', trans_abbr_thursday: 'Ju', trans_abbr_friday: 'Vi', trans_abbr_saturday: 'Sa', trans_january: 'Enero', trans_february: 'Febrero', trans_march: 'Marzo', trans_april: 'Abril', trans_may: 'Mayo', trans_june: 'Junio', trans_july: 'Julio', trans_august: 'Agosto', trans_september: 'Septiembre', trans_october: 'Octubre', trans_november: 'Noviembre', trans_december: 'Diciembre', trans_sunday: 'Domingo', trans_monday: 'Lunes', trans_tuesday: 'Martes', trans_wedsday: 'Miércoles', trans_thursday: 'Jueves', trans_friday: 'Viernes', trans_saturday: 'Sábado' },
+  ES: { trans_connected: 'Conectado', trans_disconnected: 'Sin link', trans_abbr_sunday: 'Do', trans_abbr_monday: 'Lu', trans_abbr_tuesday: 'Ma', trans_abbr_wedsday: 'Mi', trans_abbr_thursday: 'Ju', trans_abbr_friday: 'Vi', trans_abbr_saturday: 'Sa', trans_january: 'Enero', trans_february: 'Febrero', trans_march: 'Marzo', trans_april: 'Abril', trans_may: 'Mayo', trans_june: 'Junio', trans_july: 'Julio', trans_august: 'Agosto', trans_september: 'Septiembre', trans_october: 'Octubre', trans_november: 'Noviembre', trans_december: 'Diciembre', trans_sunday: 'Domingo', trans_monday: 'Lunes', trans_tuesday: 'Martes', trans_wedsday: 'Miércoles', trans_thursday: 'Jueves', trans_friday: 'Viernes', trans_saturday: 'Sábado' },
 
-    SV: { trans_connected: 'Ansluten', trans_disconnected: 'Frånkoppl', trans_abbr_sunday: 'Sö', trans_abbr_monday: 'Må', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'On', trans_abbr_thursday: 'To', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Lö', trans_january: 'Januari', trans_february: 'Februari', trans_march: 'Mars', trans_april: 'April', trans_may: 'Maj', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'Augusti', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'December', trans_sunday: 'Söndag', trans_monday: 'Måndag', trans_tuesday: 'Tisdag', trans_wedsday: 'Onsdag', trans_thursday: 'Torsdag', trans_friday: 'Fredag', trans_saturday: 'Lördag' }
+  SV: { trans_connected: 'Ansluten', trans_disconnected: 'Frånkoppl', trans_abbr_sunday: 'Sö', trans_abbr_monday: 'Må', trans_abbr_tuesday: 'Ti', trans_abbr_wedsday: 'On', trans_abbr_thursday: 'To', trans_abbr_friday: 'Fr', trans_abbr_saturday: 'Lö', trans_january: 'Januari', trans_february: 'Februari', trans_march: 'Mars', trans_april: 'April', trans_may: 'Maj', trans_june: 'Juni', trans_july: 'Juli', trans_august: 'Augusti', trans_september: 'September', trans_october: 'Oktober', trans_november: 'November', trans_december: 'December', trans_sunday: 'Söndag', trans_monday: 'Måndag', trans_tuesday: 'Tisdag', trans_wedsday: 'Onsdag', trans_thursday: 'Torsdag', trans_friday: 'Fredag', trans_saturday: 'Lördag' }
 };
 
 var CLIMACON = {
@@ -47,76 +155,16 @@ var CLIMACON = {
   'cloud_day': '"',
   'cloud_night': '#',
   'rain': '$',
-  'rain_day': '%',
-  'rain_night': '&',
   'showers': "'",
-  'showers_day': '(',
-  'showers_night': ')',
   'downpour': '*',
-  'downpour_day': '+',
-  'downpour_night': ',',
   'drizzle': '-',
-  'drizzle_day': '.',
-  'drizzle_night': '/',
-  'sleet': '0',
-  'sleet_day': '1',
-  'sleet_night': '2',
   'hail': '3',
-  'hail_day': '4',
-  'hail_night': '5',
   'flurries': '6',
-  'flurries_day': '7',
-  'flurries_night': '8',
   'snow': '9',
-  'snow_day': ':',
-  'snow_night': ';',
   'fog': '<',
-  'fog_day': '=',
-  'fog_night': '>',
-  'haze': '?',
-  'haze_day': '@',
-  'haze_night': 'A',
-  'wind': 'B',
-  'wind_cloud': 'C',
-  'wind_cloud_day': 'D',
-  'wind_cloud_night': 'E',
   'lightning': 'F',
-  'lightning_day': 'G',
-  'lightning_night': 'H',
   'sun': 'I',
-  'set': 'J',
-  'rise': 'K',
-  'low': 'L',
-  'lower': 'M',
-  'moon': 'N',
-  'new': 'O',
-  'wax_cresc': 'P',
-  'wax_quart': 'Q',
-  'wax_gib': 'R',
-  'full': 'S',
-  'wane_cresc': 'T',
-  'wane_quart': 'U',
-  'wane_gib': 'V',
-  'snowflake': 'W',
-  'tornado': 'X',
-  'thermometer': 'Y',
-  'temp_low': 'Z',
-  'temp_med-low': '[',
-  'temp_med-high': "\\",
-  'temp_high': ']',
-  'temp_full': '^',
-  'celsius': '`',
-  'fahrenheit': '_',
-  'compass': 'a',
-  'north': 'b',
-  'east': 'c',
-  'south': 'd',
-  'west': 'e',
-  'umbrella': 'f',
-  'sunglasses': 'g',
-  'cloud_refresh': 'h',
-  'cloud_up': 'i',
-  'cloud_down': 'j'
+  'moon': 'N'
 };
 
 var WMOclimacon = {
@@ -155,8 +203,11 @@ var WMOclimacon = {
 // falls back to navigator.getBattery() on older Android companion apps.
 var batteryIntervalId = null;
 var batteryFallbackTimerId = null;
+var batteryDeferredTimerId = null;
+var batteryPluginRetryTimerId = null;
 var batteryPluginSub = null;
 var batteryPluginLogged = false;
+var batteryPluginRetryAfter = 0;
 var latestPluginBattery = null;
 var batteryBusy = false;
 var lastBatterySent = null;
@@ -169,13 +220,17 @@ var weatherRetryAfter = 0;
 var weatherShown = false;
 
 var LOCATION_CACHE_MS = 60 * 60000;
+var PLUGIN_ERROR_BACKOFF_MS = 30 * 60000;
+var PERMISSION_DENIED_BACKOFF_MS = 30 * 60000;
+var permissionDeniedLogged = {};
 
 var messageQueue = [];
 var activeMessage = null;
+var messageRetryTimerId = null;
 var settingsByKey = {};
 var pendingConfiguration = null;
 
-clayConfig.forEach(function (section) {
+fullClayConfig.forEach(function (section) {
   (section.items || []).forEach(function (item) {
     if (item.messageKey) {
       settingsByKey[item.messageKey] = item;
@@ -217,6 +272,20 @@ function saveJSON(key, value) {
   }
 }
 
+function safeSetItem(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (error) {
+    console.warn('Storage error: ' + error);
+  }
+}
+
+function safeRemoveItem(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch (ignore) {}
+}
+
 function has(object, key) {
   return Object.prototype.hasOwnProperty.call(object, key);
 }
@@ -255,6 +324,15 @@ function normalizeSettings(raw) {
         value === true ||
         value === 1 ||
         value === '1';
+    } else if (item.type === 'color') {
+      // Colors are RGB integers; the config defaults are hex strings.
+      if (typeof value === 'string') {
+        value = parseInt(value.replace(/^(#|0x)/i, ''), 16);
+      }
+
+      if (!finiteNumber(value)) {
+        value = parseInt(item.defaultValue, 16);
+      }
     } else if (item.options) {
       var valid = item.options.some(function (option) {
         return String(option.value) === String(value);
@@ -318,6 +396,16 @@ function numberBoolean(value) {
     value === 1 ||
     value === '1'
   ) ? 1 : 0;
+}
+
+function weatherNeededByPhone(settings) {
+  if (!settings.weather_update) {
+    return false;
+  }
+  if (supportsComplications()) {
+    return settings.complication_mode === 1 || settings.complication_mode === 4;
+  }
+  return true;
 }
 
 // Only one AppMessage is outstanding. Coalesce queued status updates and retry
@@ -397,13 +485,16 @@ function sendActiveMessage() {
       !ok &&
       message.attempts < 3
     ) {
-      setTimeout(
-        sendActiveMessage,
+      messageRetryTimerId = setTimeout(
+        function () {
+          messageRetryTimerId = null;
+          sendActiveMessage();
+        },
         500 *
-          Math.pow(
-            2,
-            message.attempts - 1
-          )
+        Math.pow(
+          2,
+          message.attempts - 1
+        )
       );
 
       return;
@@ -465,16 +556,35 @@ function dropQueuedWeather() {
         );
       }
     );
+
+  // Cancel any aborted weather message that is waiting on a retry timer.
+  if (
+    activeMessage &&
+    activeMessage.tag === 'weather' &&
+    messageRetryTimerId !== null
+  ) {
+    clearTimeout(messageRetryTimerId);
+    messageRetryTimerId = null;
+    activeMessage = null;
+    pumpMessages();
+  }
 }
 
 function prepareConfiguration(settings) {
   var values = {
     message_type: 99
   };
-
   Object.keys(
     settingsByKey
   ).forEach(function (key) {
+    // Preset selection and battery polling interval are phone-only.
+    if (key === 'color_preset' || key === 'PhoneBatteryInterval' ||
+        (key === 'complication_mode' && !supportsComplications()) ||
+        (key === 'tap_to_cycle' && !isEmeryWatch()) ||
+        (!isColorWatch() && (COLOR_KEYS.indexOf(key) !== -1 ||
+         key === 'colored_icons' || key === 'status_colors'))) {
+      return;
+    }
     if (has(settings, key)) {
       values[key] =
         typeof settings[key] === 'boolean'
@@ -536,11 +646,12 @@ function sendConfiguration(
         pendingConfiguration =
           null;
 
-        localStorage.removeItem(
+        safeRemoveItem(
           'timely-pending-config'
         );
 
-        startPolling(true);
+        batteryPluginRetryAfter = 0;
+        startPolling(false);
       }
 
       if (onSuccess) {
@@ -548,8 +659,34 @@ function sendConfiguration(
       }
     },
 
-    onFailure
+    function (error) {
+      if (pendingConfiguration === values) {
+        pendingConfiguration = null;
+      }
+
+      if (onFailure) {
+        onFailure(error);
+      }
+    }
   );
+}
+
+function retryPendingConfiguration() {
+  if (pendingConfiguration) {
+    return true;
+  }
+
+  var pending = storedJSON('timely-pending-config', null);
+  if (!pending || !pending.settings) {
+    return false;
+  }
+
+  var retrySettings = normalizeSettings(pending.settings);
+  applyPhoneSettings(retrySettings);
+  // The watch schedules a new request after applying the saved settings.
+  // Do not fetch here: the phone cannot know the active Rotate metric.
+  sendConfiguration(retrySettings);
+  return true;
 }
 
 function abortWeather() {
@@ -572,6 +709,7 @@ function abortWeather() {
   dropQueuedWeather();
 
   weatherRetryAfter = 0;
+  permissionDeniedLogged = {};
 }
 
 function applyPhoneSettings(settings) {
@@ -582,7 +720,7 @@ function applyPhoneSettings(settings) {
 
   if (
     nextCelsius !== useCelsius ||
-    !settings.weather_update
+    !weatherNeededByPhone(settings)
   ) {
     abortWeather();
     weatherShown = false;
@@ -658,7 +796,55 @@ function extractPluginBatteryPercent(update) {
   return Math.round(value);
 }
 
-function sendPhoneBattery(percent, force, ignoreCooldown) {
+function clearBatteryDeferredTimer() {
+  if (batteryDeferredTimerId !== null) {
+    clearTimeout(batteryDeferredTimerId);
+    batteryDeferredTimerId = null;
+  }
+}
+
+function clearBatteryPluginRetryTimer() {
+  if (batteryPluginRetryTimerId !== null) {
+    clearTimeout(batteryPluginRetryTimerId);
+    batteryPluginRetryTimerId = null;
+  }
+}
+
+function clearNavigatorPollingInterval() {
+  if (batteryIntervalId !== null) {
+    clearInterval(batteryIntervalId);
+    batteryIntervalId = null;
+  }
+}
+
+function startNavigatorPollingInterval(settings) {
+  clearNavigatorPollingInterval();
+  if (
+    !hasNavigatorBattery() ||
+    !numberBoolean(settings.track_battery) ||
+    !settings.PhoneBatteryInterval
+  ) {
+    return;
+  }
+  batteryIntervalId = setInterval(
+    function () {
+      updatePhoneBattery(false, true);
+    },
+    settings.PhoneBatteryInterval * 60000
+  );
+}
+
+function scheduleBatteryDeferredSend(delayMs) {
+  clearBatteryDeferredTimer();
+  batteryDeferredTimerId = setTimeout(function () {
+    batteryDeferredTimerId = null;
+    if (latestPluginBattery !== null) {
+      sendPhoneBattery(latestPluginBattery, false, true);
+    }
+  }, Math.max(1000, delayMs));
+}
+
+function sendPhoneBattery(percent, force, ignoreCooldown, isPluginPush) {
   var settings = readSettings();
 
   if (
@@ -676,6 +862,7 @@ function sendPhoneBattery(percent, force, ignoreCooldown) {
 
   if (!force) {
     if (percent === lastBatterySent) {
+      clearBatteryDeferredTimer();
       return;
     }
 
@@ -684,9 +871,14 @@ function sendPhoneBattery(percent, force, ignoreCooldown) {
       lastBatterySent !== null &&
       (now - lastBatterySentTime) < intervalMs
     ) {
+      if ((batteryPluginSub || isPluginPush) && batteryDeferredTimerId === null) {
+        scheduleBatteryDeferredSend(intervalMs - (now - lastBatterySentTime));
+      }
       return;
     }
   }
+
+  clearBatteryDeferredTimer();
 
   enqueueMessage(
     'battery',
@@ -699,10 +891,6 @@ function sendPhoneBattery(percent, force, ignoreCooldown) {
       lastBatterySent = percent;
       lastBatterySentTime = Date.now();
 
-      localStorage.setItem(
-        'last_battery_fetch',
-        String(lastBatterySentTime)
-      );
     }
   );
 }
@@ -767,6 +955,8 @@ function stopBatteryPluginSubscription() {
     batteryFallbackTimerId = null;
   }
 
+  clearBatteryDeferredTimer();
+
   if (batteryPluginSub) {
     try {
       if (typeof batteryPluginSub.unsubscribe === 'function') {
@@ -777,21 +967,40 @@ function stopBatteryPluginSubscription() {
   }
 
   latestPluginBattery = null;
-  lastBatterySent = null;
-  lastBatterySentTime = 0;
+}
+
+function schedulePluginRetryIfNeeded() {
+  clearBatteryPluginRetryTimer();
+  if (hasNavigatorBattery() || !hasPluginBattery()) {
+    return;
+  }
+  var settings = readSettings();
+  if (!numberBoolean(settings.track_battery) || !settings.PhoneBatteryInterval) {
+    return;
+  }
+  batteryPluginRetryTimerId = setTimeout(function () {
+    batteryPluginRetryTimerId = null;
+    startBatteryPluginSubscription();
+  }, PLUGIN_ERROR_BACKOFF_MS);
 }
 
 function startBatteryPluginSubscription() {
-  if (!hasPluginBattery() || batteryPluginSub) {
+  if (!hasPluginBattery() || batteryPluginSub || Date.now() < batteryPluginRetryAfter) {
     return;
   }
 
+  var subFailed = false;
+
   try {
-    batteryPluginSub = Pebble.subscribeToSource({
+    var sub = Pebble.subscribeToSource({
       category: 'phone',
       item: 'phone_state',
       properties: ['battery_level'],
       onData: function (update) {
+        if (subFailed) {
+          return;
+        }
+
         var percent = extractPluginBatteryPercent(update);
         if (percent === null) {
           return;
@@ -802,30 +1011,58 @@ function startBatteryPluginSubscription() {
           batteryFallbackTimerId = null;
         }
 
+        // Plugin push is live; stop any fallback polling interval so JS sleeps when steady.
+        clearNavigatorPollingInterval();
+        clearBatteryPluginRetryTimer();
+
         if (!batteryPluginLogged) {
           batteryPluginLogged = true;
           console.log('Phone state plugin active: ' + percent + '%');
         }
 
+        batteryPluginRetryAfter = 0;
         latestPluginBattery = percent;
-        sendPhoneBattery(percent, lastBatterySent === null, false);
+        sendPhoneBattery(percent, false, false, true);
       },
       onError: function (error) {
+        subFailed = true;
         console.warn(
           'Phone state plugin error: ' +
           JSON.stringify(error || {})
         );
 
+        batteryPluginRetryAfter = Date.now() + PLUGIN_ERROR_BACKOFF_MS;
         stopBatteryPluginSubscription();
 
         if (hasNavigatorBattery()) {
-          fetchNavigatorBattery(lastBatterySent === null, true);
+          var settings = readSettings();
+          fetchNavigatorBattery(false, true);
+          startNavigatorPollingInterval(settings);
+        } else {
+          schedulePluginRetryIfNeeded();
         }
       }
     });
+
+    if (subFailed) {
+      try {
+        if (sub && typeof sub.unsubscribe === 'function') {
+          sub.unsubscribe();
+        }
+      } catch (ignore) {}
+      batteryPluginSub = null;
+    } else {
+      batteryPluginSub = sub;
+    }
   } catch (error) {
     batteryPluginSub = null;
+    batteryPluginRetryAfter = Date.now() + PLUGIN_ERROR_BACKOFF_MS;
     console.warn('Phone state plugin subscribe failed: ' + error);
+    if (hasNavigatorBattery()) {
+      startNavigatorPollingInterval(readSettings());
+    } else {
+      schedulePluginRetryIfNeeded();
+    }
   }
 }
 
@@ -855,10 +1092,9 @@ function updatePhoneBattery(force, ignoreCooldown) {
 }
 
 function startPolling(force) {
-  if (batteryIntervalId !== null) {
-    clearInterval(batteryIntervalId);
-    batteryIntervalId = null;
-  }
+  clearNavigatorPollingInterval();
+  clearBatteryDeferredTimer();
+  clearBatteryPluginRetryTimer();
 
   if (batteryFallbackTimerId !== null) {
     clearTimeout(batteryFallbackTimerId);
@@ -873,34 +1109,33 @@ function startPolling(force) {
     !isPhoneBatterySupported()
   ) {
     stopBatteryPluginSubscription();
+    lastBatterySent = null;
+    lastBatterySentTime = 0;
     return;
   }
 
-  if (hasPluginBattery()) {
+  if (hasPluginBattery() && Date.now() >= batteryPluginRetryAfter) {
     startBatteryPluginSubscription();
 
     if (latestPluginBattery !== null) {
-      sendPhoneBattery(latestPluginBattery, !!force, true);
+      sendPhoneBattery(latestPluginBattery, !!force, false);
     } else if (hasNavigatorBattery()) {
       // If the plugin does not deliver a reading within 3 seconds, fall back
-      // to navigator.getBattery() so Android users never see stale data.
+      // to navigator.getBattery() and periodic polling so Android stays current.
       batteryFallbackTimerId = setTimeout(function () {
         batteryFallbackTimerId = null;
         if (latestPluginBattery === null) {
           fetchNavigatorBattery(!!force, true);
+          startNavigatorPollingInterval(readSettings());
         }
       }, 3000);
     }
-  } else {
+  } else if (hasNavigatorBattery()) {
     fetchNavigatorBattery(!!force, true);
+    startNavigatorPollingInterval(settings);
+  } else {
+    schedulePluginRetryIfNeeded();
   }
-
-  batteryIntervalId = setInterval(
-    function () {
-      updatePhoneBattery(false, true);
-    },
-    settings.PhoneBatteryInterval * 60000
-  );
 }
 
 function validWeatherCache(
@@ -933,7 +1168,7 @@ function validWeatherCache(
 
 function sendWeatherCache(cache) {
   if (
-    !readSettings().weather_update ||
+    !weatherNeededByPhone(readSettings()) ||
     cache.units !==
       (useCelsius ? 1 : 0)
   ) {
@@ -941,16 +1176,22 @@ function sendWeatherCache(cache) {
   }
 
   var icon = cache.icon;
+  var night = isItNight();
 
   if (
     (
-      isItNight() &&
+      night &&
       icon === CLIMACON.sun
     ) ||
     icon === CLIMACON.moon
   ) {
     icon =
       getMoonIcon();
+  } else if (
+    night &&
+    icon === CLIMACON.cloud_day
+  ) {
+    icon = CLIMACON.cloud_night;
   }
 
   enqueueMessage(
@@ -992,6 +1233,71 @@ function weatherFailed(
   );
 }
 
+function weatherPermissionDenied(
+  job,
+  permKey,
+  reason
+) {
+  if (
+    weatherJob !== job
+  ) {
+    return;
+  }
+
+  weatherJob = null;
+
+  weatherRetryAfter =
+    Date.now() +
+    PERMISSION_DENIED_BACKOFF_MS;
+
+  if (!permissionDeniedLogged[permKey]) {
+    permissionDeniedLogged[permKey] = true;
+    console.warn(
+      'Weather paused (' +
+      reason +
+      '). Enable in Pebble app settings to resume.'
+    );
+  }
+}
+
+function queryPermissionState(
+  permissionName,
+  callback
+) {
+  if (
+    typeof Pebble === 'undefined' ||
+    !Pebble.permissions ||
+    typeof Pebble.permissions.query !== 'function'
+  ) {
+    callback('unknown');
+    return;
+  }
+
+  try {
+    var result = Pebble.permissions.query(permissionName);
+    if (result && typeof result.then === 'function') {
+      result.then(
+        function (state) {
+          var normalized =
+            typeof state === 'string'
+              ? state
+              : (state && typeof state.state === 'string' ? state.state : 'unknown');
+          callback(normalized);
+        },
+        function () {
+          callback('unknown');
+        }
+      );
+    } else if (typeof result === 'string') {
+      callback(result);
+    } else {
+      callback('unknown');
+    }
+  } catch (ignore) {
+    callback('unknown');
+  }
+}
+
 function fetchWeatherAt(
   job,
   latitude,
@@ -1030,6 +1336,37 @@ function fetchWeatherAt(
       longitude * 100
     ) / 100;
 
+  queryPermissionState(
+    'Internet/api.open-meteo.com',
+    function (permState) {
+      if (
+        weatherJob !== job ||
+        job.generation !==
+          weatherGeneration
+      ) {
+        return;
+      }
+
+      if (permState === 'denied') {
+        weatherPermissionDenied(
+          job,
+          'internet',
+          'Internet/api.open-meteo.com denied'
+        );
+        return;
+      }
+
+      delete permissionDeniedLogged.internet;
+      sendOpenMeteoRequest(job, latitude, longitude);
+    }
+  );
+}
+
+function sendOpenMeteoRequest(
+  job,
+  latitude,
+  longitude
+) {
   var request =
     new XMLHttpRequest();
 
@@ -1039,16 +1376,16 @@ function fetchWeatherAt(
     'GET',
 
     'https://api.open-meteo.com/v1/forecast?latitude=' +
-      latitude +
-      '&longitude=' +
-      longitude +
-      '&current=temperature_2m,weather_code' +
-      (
-        job.units
-          ? ''
-          : '&temperature_unit=fahrenheit'
-      ) +
-      '&timezone=auto',
+    latitude +
+    '&longitude=' +
+    longitude +
+    '&current=temperature_2m,weather_code' +
+    (
+      job.units
+        ? ''
+        : '&temperature_unit=fahrenheit'
+    ) +
+    '&timezone=auto',
 
     true
   );
@@ -1087,7 +1424,7 @@ function fetchWeatherAt(
         weatherFailed(
           job,
           'HTTP ' +
-            request.status
+          request.status
         );
 
         return;
@@ -1187,7 +1524,7 @@ function requestWeather() {
     readSettings();
 
   if (
-    !settings.weather_update
+    !weatherNeededByPhone(settings)
   ) {
     return;
   }
@@ -1275,6 +1612,33 @@ function requestWeather() {
     return;
   }
 
+  queryPermissionState(
+    'Location',
+    function (permState) {
+      if (
+        weatherJob !== job ||
+        job.generation !==
+          weatherGeneration
+      ) {
+        return;
+      }
+
+      if (permState === 'denied') {
+        weatherPermissionDenied(
+          job,
+          'location',
+          'Location permission denied'
+        );
+        return;
+      }
+
+      delete permissionDeniedLogged.location;
+      requestGeolocationForWeather(job);
+    }
+  );
+}
+
+function requestGeolocationForWeather(job) {
   try {
     navigator.geolocation
       .getCurrentPosition(
@@ -1346,7 +1710,7 @@ function requestWeather() {
           weatherFailed(
             job,
             error &&
-              error.message
+            error.message
               ? error.message
               : 'location unavailable'
           );
@@ -1379,12 +1743,16 @@ function timezoneOffset() {
 }
 
 function announceReady() {
+  var settings = readSettings();
   enqueueMessage(
     'ready',
     {
       message_type: 104,
       timezone_offset:
-        timezoneOffset()
+        timezoneOffset(),
+      track_battery: isPhoneBatterySupported()
+        ? numberBoolean(settings.track_battery)
+        : 0
     }
   );
 }
@@ -1397,6 +1765,11 @@ Pebble.addEventListener(
       'Timely phone services ready'
     );
 
+    // Resolve active watch platform after PKJS is ready so Emery settings are
+    // never stripped by an early null getActiveWatchInfo() result.
+    getWatchPlatform();
+    getClay();
+
     var settings =
       readSettings();
 
@@ -1404,21 +1777,9 @@ Pebble.addEventListener(
       settings
     );
 
-    // Synchronize the watch-side battery display with this phone's actual
-    // capability. Older iOS companion apps without plugins auto-disable it.
-    enqueueMessage(
-      'battery-capability',
-      {
-        message_type: 99,
-        track_battery: isPhoneBatterySupported()
-          ? numberBoolean(settings.track_battery)
-          : 0
-      }
-    );
-
-    // Battery tracking is independent of the watch-version handshake, so start
-    // it immediately rather than waiting for a round-trip AppMessage.
-    startPolling(true);
+    // Battery tracking is independent of the watch-version handshake; start
+    // immediately without forcing duplicate sends once a reading is cached.
+    startPolling(false);
 
     lastCoordinates =
       storedJSON(
@@ -1461,13 +1822,17 @@ Pebble.addEventListener(
 
   function () {
     // Normalize obsolete saved values before Clay renders its select controls.
-    saveJSON(
-      'clay-settings',
-      readSettings()
-    );
+    var current = readSettings();
+    saveJSON('clay-settings', current);
+
+    try {
+      buildClay(current);
+    } catch (error) {
+      console.warn('Palette error: ' + error);
+    }
 
     Pebble.openURL(
-      clay.generateUrl()
+      getClay().generateUrl()
     );
   }
 );
@@ -1488,27 +1853,16 @@ Pebble.addEventListener(
     try {
       var settings =
         normalizeSettings(
-          clay.getSettings(
+          getClay().getSettings(
             event.response,
             false
           )
         );
 
-      applyPhoneSettings(
-        settings
-      );
-
-      sendConfiguration(
-        settings,
-
-        function () {
-          if (
-            settings.weather_update
-          ) {
-            requestWeather();
-          }
-        }
-      );
+      applyPhoneSettings(settings);
+      // A settings save is not a weather request. The watch knows which
+      // complication is visible after applying the configuration.
+      sendConfiguration(settings);
     } catch (error) {
       console.warn(
         'Configuration error: ' +
@@ -1548,16 +1902,21 @@ Pebble.addEventListener(
         }
       );
 
+      // If an earlier Clay save failed while disconnected, retry it on reconnect.
+      retryPendingConfiguration();
+
       // A type-103 request is also sent on Bluetooth reconnect whenever phone
-      // battery tracking is enabled. Force a fresh battery value immediately.
-      updatePhoneBattery(true, true);
+      // battery tracking is enabled. Sync immediately only if the value changed.
+      updatePhoneBattery(false, true);
     } else if (
       type === 104 ||
       type === 106
     ) {
-      // A not-yet-acknowledged settings save takes precedence over an older snapshot.
+      // A not-yet-acknowledged settings save (in flight or queued in storage)
+      // takes precedence over an older watch snapshot and retries immediately.
+      var hasPendingConfig = retryPendingConfiguration();
       if (
-        !pendingConfiguration
+        !hasPendingConfig
       ) {
         var settings =
           readSettings();
@@ -1600,17 +1959,14 @@ Pebble.addEventListener(
         }
 
         if (
-          has(
-            settingsByKey,
-            'complication_mode'
-          ) &&
+          supportsComplications() &&
           finiteNumber(
             payload.complication_mode
           ) &&
           payload.complication_mode >=
             0 &&
           payload.complication_mode <=
-            4 &&
+            5 &&
           Math.floor(
             payload.complication_mode
           ) ===
@@ -1621,10 +1977,7 @@ Pebble.addEventListener(
         }
 
         if (
-          has(
-            settingsByKey,
-            'tap_to_cycle'
-          ) &&
+          isEmeryWatch() &&
           (
             payload.tap_to_cycle ===
               0 ||
@@ -1647,9 +2000,9 @@ Pebble.addEventListener(
       ) {
         if (
           payload.send_watch_version !==
-          undefined
+            undefined
         ) {
-          localStorage.setItem(
+          safeSetItem(
             'version_watch',
             String(
               payload.send_watch_version
@@ -1659,9 +2012,9 @@ Pebble.addEventListener(
 
         if (
           payload.send_config_version !==
-          undefined
+            undefined
         ) {
-          localStorage.setItem(
+          safeSetItem(
             'version_config',
             String(
               payload.send_config_version
@@ -1672,7 +2025,7 @@ Pebble.addEventListener(
         // Polling already starts in the JS ready handler. Re-arm the interval
         // without forcing a duplicate battery transmission after the handshake.
         startPolling(false);
-      } else {
+      } else if (!hasPendingConfig) {
         requestWeather();
       }
     }
@@ -1702,20 +2055,9 @@ var SunCalc;
   function toJulian(date) {
     return (
       date.valueOf() /
-      dayMs -
+        dayMs -
       0.5 +
       J1970
-    );
-  }
-
-  function fromJulian(j) {
-    return new Date(
-      (
-        j +
-        0.5 -
-        J1970
-      ) *
-      dayMs
     );
   }
 
@@ -1732,13 +2074,13 @@ var SunCalc;
   ) {
     return atan(
       sin(l) *
-        cos(
-          rad * 23.4397
-        ) -
-        tan(b) *
-          sin(
-            rad * 23.4397
-          ),
+      cos(
+        rad * 23.4397
+      ) -
+      tan(b) *
+      sin(
+        rad * 23.4397
+      ),
 
       cos(l)
     );
@@ -1750,14 +2092,14 @@ var SunCalc;
   ) {
     return asin(
       sin(b) *
-        cos(
-          rad * 23.4397
-        ) +
-        cos(b) *
-          sin(
-            rad * 23.4397
-          ) *
-          sin(l)
+      cos(
+        rad * 23.4397
+      ) +
+      cos(b) *
+      sin(
+        rad * 23.4397
+      ) *
+      sin(l)
     );
   }
 
@@ -1770,9 +2112,9 @@ var SunCalc;
       sin(H),
 
       cos(H) *
-        sin(phi) -
-        tan(dec) *
-          cos(phi)
+      sin(phi) -
+      tan(dec) *
+      cos(phi)
     );
   }
 
@@ -1783,10 +2125,10 @@ var SunCalc;
   ) {
     return asin(
       sin(phi) *
-        sin(dec) +
-        cos(phi) *
-          cos(dec) *
-          cos(H)
+      sin(dec) +
+      cos(phi) *
+      cos(dec) *
+      cos(H)
     );
   }
 
@@ -1796,11 +2138,11 @@ var SunCalc;
   ) {
     return (
       rad *
-        (
-          280.16 +
-          360.9856235 *
-            d
-        ) -
+      (
+        280.16 +
+        360.9856235 *
+        d
+      ) -
       lw
     );
   }
@@ -1813,7 +2155,7 @@ var SunCalc;
       (
         357.5291 +
         0.98560028 *
-          d
+        d
       )
     );
   }
@@ -1825,11 +2167,11 @@ var SunCalc;
       rad *
       (
         1.9148 *
-          sin(M) +
+        sin(M) +
         0.02 *
-          sin(2 * M) +
+        sin(2 * M) +
         0.0003 *
-          sin(3 * M)
+        sin(3 * M)
       )
     );
   }
@@ -1842,7 +2184,7 @@ var SunCalc;
       M +
       C +
       rad *
-        102.9372 +
+      102.9372 +
       PI
     );
   }
@@ -1919,250 +2261,13 @@ var SunCalc;
       };
     };
 
-  var times = [
-    [
-      -0.83,
-      'sunrise',
-      'sunset'
-    ],
-
-    [
-      -0.3,
-      'sunriseEnd',
-      'sunsetStart'
-    ],
-
-    [
-      -6,
-      'dawn',
-      'dusk'
-    ],
-
-    [
-      -12,
-      'nauticalDawn',
-      'nauticalDusk'
-    ],
-
-    [
-      -18,
-      'nightEnd',
-      'night'
-    ],
-
-    [
-      6,
-      'goldenHourEnd',
-      'goldenHour'
-    ]
-  ];
-
-  function getJulianCycle(
-    d,
-    lw
-  ) {
-    return Math.round(
-      d -
-      0.0009 -
-      lw /
-        (2 * PI)
-    );
-  }
-
-  function getApproxTransit(
-    Ht,
-    lw,
-    n
-  ) {
-    return (
-      0.0009 +
-      (
-        Ht +
-        lw
-      ) /
-        (2 * PI) +
-      n
-    );
-  }
-
-  function getSolarTransitJ(
-    ds,
-    M,
-    L
-  ) {
-    return (
-      J2000 +
-      ds +
-      0.0053 *
-        sin(M) -
-      0.0069 *
-        sin(2 * L)
-    );
-  }
-
-  function getHourAngle(
-    h,
-    phi,
-    d
-  ) {
-    return acos(
-      (
-        sin(h) -
-        sin(phi) *
-          sin(d)
-      ) /
-      (
-        cos(phi) *
-        cos(d)
-      )
-    );
-  }
-
-  SunCalc.getTimes =
-    function (
-      date,
-      lat,
-      lng
-    ) {
-      var lw =
-        rad * -lng;
-
-      var phi =
-        rad * lat;
-
-      var d =
-        toDays(date);
-
-      var n =
-        getJulianCycle(
-          d,
-          lw
-        );
-
-      var ds =
-        getApproxTransit(
-          0,
-          lw,
-          n
-        );
-
-      var M =
-        getSolarMeanAnomaly(
-          ds
-        );
-
-      var C =
-        getEquationOfCenter(
-          M
-        );
-
-      var L =
-        getEclipticLongitude(
-          M,
-          C
-        );
-
-      var dec =
-        getDeclination(
-          L,
-          0
-        );
-
-      var Jnoon =
-        getSolarTransitJ(
-          ds,
-          M,
-          L
-        );
-
-      function getSetJ(h) {
-        var w =
-          getHourAngle(
-            h,
-            phi,
-            dec
-          );
-
-        var a =
-          getApproxTransit(
-            w,
-            lw,
-            n
-          );
-
-        return getSolarTransitJ(
-          a,
-          M,
-          L
-        );
-      }
-
-      var result = {
-        solarNoon:
-          fromJulian(
-            Jnoon
-          ),
-
-        nadir:
-          fromJulian(
-            Jnoon -
-            0.5
-          )
-      };
-
-      var i;
-      var len;
-      var time;
-      var Jset;
-      var Jrise;
-
-      for (
-        i = 0,
-        len = times.length;
-        i < len;
-        i += 1
-      ) {
-        time =
-          times[i];
-
-        Jset =
-          getSetJ(
-            time[0] *
-              rad
-          );
-
-        Jrise =
-          Jnoon -
-          (
-            Jset -
-            Jnoon
-          );
-
-        result[
-          time[1]
-        ] =
-          fromJulian(
-            Jrise
-          );
-
-        result[
-          time[2]
-        ] =
-          fromJulian(
-            Jset
-          );
-      }
-
-      return result;
-    };
-
   function getMoonCoords(d) {
     var L =
       rad *
       (
         218.316 +
         13.176396 *
-          d
+        d
       );
 
     var M =
@@ -2170,7 +2275,7 @@ var SunCalc;
       (
         134.963 +
         13.064993 *
-          d
+        d
       );
 
     var F =
@@ -2178,24 +2283,24 @@ var SunCalc;
       (
         93.272 +
         13.229350 *
-          d
+        d
       );
 
     var l =
       L +
       rad *
-        6.289 *
-        sin(M);
+      6.289 *
+      sin(M);
 
     var b =
       rad *
-        5.128 *
-        sin(F);
+      5.128 *
+      sin(F);
 
     var dt =
       385001 -
       20905 *
-        cos(M);
+      cos(M);
 
     return {
       ra:
@@ -2231,23 +2336,23 @@ var SunCalc;
       var phi =
         acos(
           sin(s.dec) *
-            sin(m.dec) +
+          sin(m.dec) +
           cos(s.dec) *
-            cos(m.dec) *
-            cos(
-              s.ra -
-              m.ra
-            )
+          cos(m.dec) *
+          cos(
+            s.ra -
+            m.ra
+          )
         );
 
       var inc =
         atan(
           sdist *
-            sin(phi),
+          sin(phi),
 
           m.dist -
-            sdist *
-              cos(phi)
+          sdist *
+          cos(phi)
         );
 
       return {
@@ -2261,19 +2366,19 @@ var SunCalc;
         angle:
           atan(
             cos(s.dec) *
-              sin(
-                s.ra -
-                m.ra
-              ),
+            sin(
+              s.ra -
+              m.ra
+            ),
 
             sin(s.dec) *
-              cos(m.dec) -
-              cos(s.dec) *
-                sin(m.dec) *
-                cos(
-                  s.ra -
-                  m.ra
-                )
+            cos(m.dec) -
+            cos(s.dec) *
+            sin(m.dec) *
+            cos(
+              s.ra -
+              m.ra
+            )
           )
       };
     };
@@ -2291,17 +2396,16 @@ function isItNight() {
   var now =
     new Date();
 
-  var sunInfo =
-    SunCalc.getTimes(
+  var sunPos =
+    SunCalc.getPosition(
       now,
       lastCoordinates.latitude,
       lastCoordinates.longitude
     );
 
-  return (
-    sunInfo.sunset < now ||
-    now < sunInfo.sunrise
-  );
+  // Matches the standard -0.83 deg sunrise/sunset solar horizon threshold
+  // without UTC day-rollover or polar Invalid Date edge cases.
+  return finiteNumber(sunPos.altitude) && sunPos.altitude < (-0.83 * Math.PI / 180);
 }
 
 function getMoonIcon() {
@@ -2315,14 +2419,14 @@ function getMoonIcon() {
 
   if (
     moonInfo.fraction <=
-    0.05
+      0.05
   ) {
     return "O";
   }
 
   if (
     moonInfo.fraction >=
-    0.95
+      0.95
   ) {
     return "S";
   }
@@ -2337,8 +2441,8 @@ function getMoonIcon() {
       : (
           moonInfo.fraction <= 0.65
         )
-        ? "Q"
-        : "R";
+          ? "Q"
+          : "R";
   }
 
   return (
@@ -2348,6 +2452,6 @@ function getMoonIcon() {
     : (
         moonInfo.fraction <= 0.65
       )
-      ? "U"
-      : "V";
+        ? "U"
+        : "V";
 }
